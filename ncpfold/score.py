@@ -243,15 +243,27 @@ def extras_mask(names: Sequence[str], groups) -> np.ndarray:
     return np.array(out, dtype=bool)
 
 
-def extras_folds(folds, mask: np.ndarray, names: Sequence[str], groups=None):
+EXTRAS_CONTEXTS = ("clean", "leaky")
+
+
+def extras_folds(folds, mask: np.ndarray, names: Sequence[str], groups=None, context: str = "clean"):
     """Validation folds on the never-tested images: pseudo-fold k tests the
     extras whose PATIENT (group) hashes to k, so a patient's images never sit
     on both sides of a pseudo-fold; without a table the image name is the
-    unit. Training side = stored fold k's training side without them. Every
-    extra is tested exactly once; no tested image of the benchmark is ever a
-    query."""
+    unit. Every extra is tested exactly once; no tested image of the
+    benchmark is ever a query.
+
+    Training side (1 Nov): ``clean`` = stored fold k's training side without
+    every image of the queried patients, so a query never has its own
+    patient's rank-0 image (tested in another fold, hence in this training
+    side) in its context; ``leaky`` = without the queries only, the protocol
+    of every validation scoring before 1 Nov. Either way the share of queries
+    whose patient had another image in the training side is printed per
+    pseudo-fold (counts only)."""
     import hashlib
 
+    if context not in EXTRAS_CONTEXTS:
+        raise ValueError(f"context must be one of {EXTRAS_CONTEXTS}, got {context!r}")
     n_folds = len(folds)
 
     def unit(i):
@@ -261,13 +273,28 @@ def extras_folds(folds, mask: np.ndarray, names: Sequence[str], groups=None):
     bucket = {i: int(hashlib.sha1(unit(i).encode()).hexdigest(), 16) % n_folds
               for i in np.flatnonzero(mask)}
     out = []
+    n_q = n_own = 0
     for k, (tr, te) in enumerate(folds):
         te_k = np.array(sorted(i for i, b in bucket.items() if b == k), dtype=int)
-        missing = [i for i in te_k if i not in set(int(j) for j in tr)]
+        tr_set = set(int(j) for j in tr)
+        missing = [i for i in te_k if i not in tr_set]
         if missing:
             raise ValueError(f"{len(missing)} validation images are not in fold {k}'s training side")
-        tr_k = np.array(sorted(set(int(j) for j in tr) - set(int(i) for i in te_k)), dtype=int)
-        out.append((tr_k, te_k))
+        rest = tr_set - set(int(i) for i in te_k)
+        units_rest = {}
+        for j in rest:
+            units_rest.setdefault(unit(j), []).append(j)
+        own = sum(1 for i in te_k if unit(int(i)) in units_rest)
+        n_q += len(te_k); n_own += own
+        print(f"  validation pseudo-fold {k}: {len(te_k)} queries, {own} with another image of the same "
+              f"patient in the training side ({own / max(len(te_k), 1):.3f}), "
+              f"{'removed' if context == 'clean' else 'kept'}", flush=True)
+        if context == "clean":
+            drop = {j for i in te_k for j in units_rest.get(unit(int(i)), ())}
+            rest -= drop
+        out.append((np.array(sorted(rest), dtype=int), te_k))
+    print(f"  validation ({context} context): {n_own} of {n_q} queries "
+          f"({n_own / max(n_q, 1):.3f}) had another image of the same patient in the training side", flush=True)
     return out
 
 
@@ -329,7 +356,7 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
                modality: str = "receptor", scenario_name: str = "ideal",
                deficits=None, with_volume: bool = False, with_nmf: bool = False,
                groups_csv: Optional[str] = None, test_singles: bool = False,
-               test_extras: bool = False,
+               test_extras: bool = False, extras_context: str = "clean",
                estimators: Sequence[str] = (), only_estimators: bool = False,
                ensemble: bool = False, ensemble_only: bool = False,
                only_folds: Optional[Sequence[int]] = None,
@@ -387,7 +414,7 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
             folds = restrict_test(folds, singles_mask(names, groups))
         if test_extras:
             # the validation set: the never-tested images, in pseudo-folds
-            folds = extras_folds(folds, extras_mask(names, groups), names, groups)
+            folds = extras_folds(folds, extras_mask(names, groups), names, groups, context=extras_context)
         fold_tag, fold_kw = "", {}
         if only_folds is not None:
             keep = sorted(set(int(k) for k in only_folds))
@@ -402,7 +429,10 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
             fold_kw = {"fold_ids": keep}
 
         channel = meta.get("channel", "primary")
-        suffix = "-singles" if test_singles else ("-extras" if test_extras else "")
+        # the clean validation context gets its own suffix, so its results never
+        # overwrite (or get mistaken for) the earlier leaky "-extras" scorings
+        suffix = "-singles" if test_singles else (
+            ("-extras" if extras_context == "leaky" else "-extrasclean") if test_extras else "")
         protocol = (f"grp-{gmode}" if gmode else "img") + suffix + fold_tag
         name = f"{meta['eid']}|{meta['label']}|seed{meta['seed']}|{meta.get('budget', 'chain')}|{channel}|{protocol}"
         print(f"scoring {name} ({task} task, {modality}, {scenario_name}) ...", flush=True)
@@ -538,6 +568,10 @@ def main(argv=None):
                     help="validation set: the never-tested images (later acquisitions and groups "
                          "without a rank-0 image), in pseudo-folds, trained on the stored fold's "
                          "training side without them; needs --groups")
+    ap.add_argument("--extras-context", choices=EXTRAS_CONTEXTS, default="clean",
+                    help="with --test-extras: clean (default, 1 Nov) also removes from the context every "
+                         "other image of the queried patients; leaky keeps them, as every validation "
+                         "scoring before 1 Nov (outputs under -extras instead of -extrasclean)")
     ap.add_argument("--test-singles", action="store_true",
                     help="evaluate only patients with a single image (the paper's evaluation "
                          "set); training sides and stored folds unchanged, so no image of a "
@@ -546,7 +580,8 @@ def main(argv=None):
     score_reps(args.reps, args.data_dir, args.atlas_dir, args.out_root, modality=args.modality,
                scenario_name=args.scenario, deficits=args.deficits,
                with_volume=args.with_volume, with_nmf=args.with_nmf, groups_csv=args.groups,
-               test_singles=args.test_singles, test_extras=args.test_extras, estimators=args.estimators,
+               test_singles=args.test_singles, test_extras=args.test_extras,
+               extras_context=args.extras_context, estimators=args.estimators,
                only_estimators=args.only_estimators, ensemble=args.ensemble,
                ensemble_only=args.ensemble_only, only_folds=args.only_folds,
                classifiers=args.classifiers)

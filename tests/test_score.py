@@ -200,6 +200,40 @@ def test_validation_extras_are_served_from_the_training_side(tmp_path):
     np.testing.assert_array_equal(extras_mask(names, gt), mask)
 
 
+def test_clean_validation_context_drops_the_queried_patients_other_images(capsys):
+    """1 Nov: a later acquisition must not have its own patient's rank-0 image
+    in the context (clean, the default); leaky keeps it, as before."""
+    from ncpfold.folds import GroupTable
+    from ncpfold.score import extras_folds, extras_mask
+
+    n, n_folds = 40, 4
+    names = [f"img{i:02d}" for i in range(n)]
+    groups = GroupTable({names[i]: (f"g{i}", 0) for i in range(30)})
+    groups.update({names[30 + j]: (f"g{j}", 1) for j in range(8)})     # extras of patients 0-7
+    groups.update({names[38]: ("gx", 1), names[39]: ("gx", 2)})
+    mask = extras_mask(names, groups)
+    folds = all_folds(n, n_folds, names=names, groups=groups, mode="giles")
+    own = {30 + j: j for j in range(8)}                                 # query -> its patient's rank-0 image
+    clean = extras_folds(folds, mask, names, groups)
+    leaky = extras_folds(folds, mask, names, groups, context="leaky")
+    n_kept = 0
+    for (tr_c, te_c), (tr_l, te_l), (tr0, _) in zip(clean, leaky, folds):
+        np.testing.assert_array_equal(te_c, te_l)
+        assert set(tr_c.tolist()) <= set(tr_l.tolist())
+        for q in te_c.tolist():
+            if q in own:
+                assert own[q] not in set(tr_c.tolist())
+                n_kept += own[q] in set(tr_l.tolist())
+        # only images of queried patients are removed
+        removed = set(tr_l.tolist()) - set(tr_c.tolist())
+        assert removed <= {own[q] for q in te_c.tolist() if q in own}
+    assert n_kept > 0                                                   # the leaky protocol does keep some
+    out = capsys.readouterr().out
+    assert f"{n_kept} of 10 queries" in out and "(clean context)" in out
+    with pytest.raises(ValueError):
+        extras_folds(folds, mask, names, groups, context="other")
+
+
 def test_seed_ensemble_of_pfn_checkpoints_averages_potential_outcomes(monkeypatch, tmp_path):
     """'a.pt+b.pt' registers one estimator whose mu1 / mu0 are the members' means."""
     import ncpfold.score as sc
