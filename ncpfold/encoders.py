@@ -141,6 +141,14 @@ def _vae_cfg(meta: Dict, rep: str, zdim: int, seed: int, out_dir: str,
         # 29 Oct (E1b): the disconnectome likelihood, "mse" (default) or "bce";
         # set only when the variant pins it, so earlier variants are unchanged
         cfg["vae"]["disco_recon"] = str(meta["disco_recon"])
+    # 2 Nov (E13): the contour term on the binarised disconnectome, the KL
+    # weight and the post-warm-up checkpoint choice, again only when pinned
+    if rep == "disconnectome" and meta.get("disco_contour"):
+        cfg["vae"]["disco_contour"] = float(meta["disco_contour"])
+    if "beta_max" in meta:
+        cfg["vae"]["beta_max"] = float(meta["beta_max"])
+    if "select_after_warmup" in meta:
+        cfg["vae"]["select_after_warmup"] = bool(meta["select_after_warmup"])
     cfg["vae"]["use_daft"] = False
     cfg["vae"]["use_ard"] = bool(meta.get("use_ard", False))
     cfg["vae"]["use_pns"] = bool(meta.get("use_pns", False))
