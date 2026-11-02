@@ -352,6 +352,34 @@ def resolve_classifiers(classifiers: Optional[Sequence[str]], estimators: Sequen
     return base + names
 
 
+APPEND_FEATURES = {"vol": ["vol"], "centroid": ["centroid_x", "centroid_y", "centroid_z"]}
+
+
+def with_appended_features(lookup, labels, kinds: Sequence[str]):
+    """The lookup with per-image features of the scored map appended to the
+    latents (2 Nov): ``vol`` (log of the voxel count above 0.5) and
+    ``centroid`` (its x, y, z), the plain representations the trial framework
+    offers next to embeddings (InterSynth, section 5.4). They come from the
+    image itself, not from the functional parcellation that defines the
+    effect. Each side is standardised with the training side's statistics."""
+    cols = [c for k in kinds for c in APPEND_FEATURES[k]]
+    F = labels[cols].to_numpy(dtype=np.float64)
+    if "vol" in cols:
+        j = cols.index("vol")
+        F[:, j] = np.log1p(F[:, j])
+
+    def _lookup(tr_idx, te_idx):
+        Ztr, Zte = lookup(tr_idx, te_idx)
+        Ftr, Fte = F[np.asarray(tr_idx)], F[np.asarray(te_idx)]
+        mu, sd = Ftr.mean(0), Ftr.std(0)
+        sd[sd == 0] = 1.0
+        return (np.hstack([Ztr, (Ftr - mu) / sd]).astype(Ztr.dtype),
+                np.hstack([Zte, (Fte - mu) / sd]).astype(Zte.dtype))
+
+    _lookup.n_folds = lookup.n_folds
+    return _lookup
+
+
 def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str,
                modality: str = "receptor", scenario_name: str = "ideal",
                deficits=None, with_volume: bool = False, with_nmf: bool = False,
@@ -360,7 +388,8 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
                estimators: Sequence[str] = (), only_estimators: bool = False,
                ensemble: bool = False, ensemble_only: bool = False,
                only_folds: Optional[Sequence[int]] = None,
-               classifiers: Optional[Sequence[str]] = None) -> List[Dict]:
+               classifiers: Optional[Sequence[str]] = None,
+               append_features: Optional[Sequence[str]] = None) -> List[Dict]:
     """``estimators``: extra in-context estimators registered in the main
     package's replica (``causalpfn`` = the off-the-shelf CausalPFN with fixed
     weights, the design's Tier-4 evaluator; a checkpoint path, or one with
@@ -399,6 +428,8 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
             ensemble_lookup([fold_lookup(d, len(files)) for d in unit_dirs])
         if lookup.n_folds != n_folds:
             sys.exit(f"{rep_dir}: {lookup.n_folds} folds stored, meta says {n_folds}")
+        if append_features:
+            lookup = with_appended_features(lookup, labels, append_features)
         gmode = meta.get("group_mode") or None
         if gmode and groups is None:
             sys.exit(f"{rep_dir} was trained on group-aware folds ({gmode}); pass --groups")
@@ -433,6 +464,8 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
         # overwrite (or get mistaken for) the earlier leaky "-extras" scorings
         suffix = "-singles" if test_singles else (
             ("-extras" if extras_context == "leaky" else "-extrasclean") if test_extras else "")
+        if append_features:
+            suffix += "-feat" + "+".join(append_features)
         protocol = (f"grp-{gmode}" if gmode else "img") + suffix + fold_tag
         name = f"{meta['eid']}|{meta['label']}|seed{meta['seed']}|{meta.get('budget', 'chain')}|{channel}|{protocol}"
         print(f"scoring {name} ({task} task, {modality}, {scenario_name}) ...", flush=True)
@@ -568,6 +601,9 @@ def main(argv=None):
                     help="validation set: the never-tested images (later acquisitions and groups "
                          "without a rank-0 image), in pseudo-folds, trained on the stored fold's "
                          "training side without them; needs --groups")
+    ap.add_argument("--append-features", nargs="+", choices=sorted(APPEND_FEATURES), default=None,
+                    help="append per-image features of the scored map to the latents: vol (log voxel "
+                         "count above 0.5), centroid (x, y, z); outputs under a -feat... suffix")
     ap.add_argument("--extras-context", choices=EXTRAS_CONTEXTS, default="clean",
                     help="with --test-extras: clean (default, 1 Nov) also removes from the context every "
                          "other image of the queried patients; leaky keeps them, as every validation "
@@ -584,7 +620,7 @@ def main(argv=None):
                extras_context=args.extras_context, estimators=args.estimators,
                only_estimators=args.only_estimators, ensemble=args.ensemble,
                ensemble_only=args.ensemble_only, only_folds=args.only_folds,
-               classifiers=args.classifiers)
+               classifiers=args.classifiers, append_features=args.append_features)
 
 
 if __name__ == "__main__":
