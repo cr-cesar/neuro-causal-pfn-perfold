@@ -107,10 +107,37 @@ E5c (need the clinical CSV), E12 (Phase 2).
   and E5 0.317. Compare like with like: this study's E1 (chain budget) is the
   new baseline for this study's E2 to E11.
 
+## Labels, trained exports, provenance and switches (Phase 1b, F6)
+
+Needs the main package at or after its Phase 1b F6 change.
+
+- **Labels are required.** E5b (PNS) and E9a/E9b (SupCon) read their label
+  from `--outcome-csv` (columns `id,outcome`), E10b its environment from
+  `--env-csv` (columns `id,env`). Without them, or with an image missing from
+  the file, the trainer stops. Before this change the adapters never passed
+  these files and the trainers silently drew a random 0/1 label (E5b, E9a,
+  E9b) or a random environment index (E10b) per image.
+- **Every exported layer is trained.** Before a fold's latents are written,
+  every parameter the exported latent depends on must have changed during
+  training. E9c's Phase 1 readout (mean token through `to_latent`, a layer the
+  training never reaches) is refused; `--no-latent-projection` exports the
+  pooled encoder tokens instead (`--pooling mean`, 384 values, or `flatten`,
+  all 252 tokens).
+- **Provenance.** Every checkpoint stores the commit and dirty flag of the main
+  package (and, under `cfg["runner"]`, of this repository), the seed, the
+  epochs planned and completed, the full config and the md5 of each label
+  file. `meta.json` repeats them under `training`.
+- **Input switch.** `--input lesion|disconnectome|both` for the MAE (E9c) and
+  the conditional HVAE (E10a to E10c); default `lesion`, as in Phase 1. The
+  VAE variants take their input from the registry, as before.
+
+The qsub script takes the same as `OUTCOME_CSV`, `ENV_CSV`, `INPUT`, `POOLING`
+and `LATENT_PROJECTION=0`; `python -m ncpfold.plan --emit-qsub` passes
+`--outcome-csv` and `--env-csv` to every job.
+
 ## Status
 
 - Adapters for all six trainer kinds (`ncpfold/encoders.py`); the VAE family,
-  early fusion and DMVAE are exercised end to end by the tests on a tiny
-  synthetic cohort. Contrastive, MAE and DSCM adapters follow the same
-  pattern and are validated by their first real fold.
+  early fusion, DMVAE, E5b, E9a, E9c and E10b are exercised end to end by the
+  tests on a tiny synthetic cohort (E9b and E10a/E10c share their adapters).
 - Tests run on CPU without the real data.

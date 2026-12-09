@@ -11,6 +11,15 @@ logs of the training go to ``<out-root>/<eid>/<label>/seed<S>/fold<K>/``.
 
 The training seed is ``1000 * seed + fold`` so folds of one study seed start
 from different initialisations while staying reproducible.
+
+Phase 1b (F6): ``--outcome-csv`` (id,outcome) and ``--env-csv`` (id,env) give
+the label and environment files the label-needing objectives require (E5b,
+E9a, E9b; E10b); without them those trainers stop. ``--input``, ``--pooling``
+and ``--no-latent-projection`` are the masked autoencoder's and the
+conditional HVAE's switches (defaults: Phase 1). ``meta.json`` records, under
+``training``, the commits and dirty flags of both repositories, the trainer
+seed, the epochs planned and completed, the label files with their md5 and the
+switches used.
 """
 from __future__ import annotations
 
@@ -32,7 +41,8 @@ from .folds import (N_FOLDS, list_images, load_groups, make_fold_dirs,
 def run_fold(eid: str, run, label, seed: int, fold: int, data_dir: str, out_root: str,
              task: str = "disconnectome", budget: str = "chain", n_folds: int = N_FOLDS,
              overrides=None, device: str = "auto", force: bool = False,
-             groups_csv: Optional[str] = None, group_mode: str = "giles") -> str:
+             groups_csv: Optional[str] = None, group_mode: str = "giles",
+             options: Optional[dict] = None) -> str:
     spec = find_run(eid, run=run, label=label)
     groups = load_groups(groups_csv)
     dirs = modality_dirs(data_dir)
@@ -55,9 +65,11 @@ def run_fold(eid: str, run, label, seed: int, fold: int, data_dir: str, out_root
           f"{len(tr_idx)} train / {len(te_idx)} test | {protocol} folds | kind {spec.kind} | budget {budget}")
 
     t0 = time.time()
-    codes = train_and_encode(spec, 1000 * seed + fold, fold_info["dirs"], dirs, names,
+    trainer_seed = 1000 * seed + fold
+    record = {"trainer_seed": trainer_seed}
+    codes = train_and_encode(spec, trainer_seed, fold_info["dirs"], dirs, names,
                              os.path.join(var_dir, f"fold{fold}"), budget=budget,
-                             overrides=overrides, device=device)
+                             overrides=overrides, device=device, options=options, record=record)
     primary = primary_channel(codes)
     # Every channel is kept under its own folder; "folds/" holds the primary
     # one (the channel the Phase-1 leaderboard certified: disconnectome when
@@ -69,7 +81,7 @@ def run_fold(eid: str, run, label, seed: int, fold: int, data_dir: str, out_root
         for target in targets:
             _write_fold(target, Z, tr_idx, te_idx, names, fold, n_folds, eid, spec, seed,
                         budget, task, channel, channel == primary,
-                        group_mode if groups is not None else None)
+                        group_mode if groups is not None else None, training=record)
     Zp = codes[primary]
     print(f"wrote {npz_path} [{primary}]  Ztr{Zp[tr_idx].shape} Zte{Zp[te_idx].shape}  "
           f"channels {sorted(codes)}  ({(time.time() - t0) / 3600:.2f} h)")
@@ -80,7 +92,7 @@ CHANNEL_DIRS = {"disconnectome": "folds_disco", "lesion": "folds_lesion", "both"
 
 
 def _write_fold(folder, Z, tr_idx, te_idx, names, fold, n_folds, eid, spec, seed,
-                budget, task, channel, is_primary, group_mode=None):
+                budget, task, channel, is_primary, group_mode=None, training=None):
     os.makedirs(folder, exist_ok=True)
     np.savez(os.path.join(folder, f"fold{fold}.npz"), Ztr=Z[tr_idx], Zte=Z[te_idx],
              tr_idx=tr_idx, te_idx=te_idx, files=np.array(names), fold=fold, n_folds=n_folds,
@@ -91,6 +103,8 @@ def _write_fold(folder, Z, tr_idx, te_idx, names, fold, n_folds, eid, spec, seed
             "budget": budget, "task": task, "n_folds": n_folds, "dim": int(Z.shape[1]),
             "channel": channel, "primary": bool(is_primary), "group_mode": group_mode,
             "meta": {k: (list(v) if isinstance(v, tuple) else v) for k, v in spec.meta.items()}}
+    if training is not None:
+        meta["training"] = training
     with open(os.path.join(folder, "meta.json"), "w") as f:
         json.dump(meta, f, indent=2, default=str)
 
@@ -116,12 +130,26 @@ def main(argv=None):
                     help="filename,group,rank CSV for group-aware folds (kept outside git)")
     ap.add_argument("--group-mode", default="giles", choices=["giles", "strict"])
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--outcome-csv", default=None,
+                    help="id,outcome CSV: the label of E5b (PNS) and E9a/E9b (SupCon); required by them")
+    ap.add_argument("--env-csv", default=None,
+                    help="id,env CSV: the environment of E10b; required by it")
+    ap.add_argument("--input", default=None, choices=["lesion", "disconnectome", "both"],
+                    help="map(s) read by the MAE (E9c) and conditional HVAE (E10a-c); default lesion")
+    ap.add_argument("--pooling", default=None, choices=["mean", "flatten"],
+                    help="MAE token pooling for the exported latent; default mean")
+    ap.add_argument("--no-latent-projection", dest="latent_projection", action="store_const",
+                    const=False, default=None,
+                    help="export the MAE's pooled tokens, not its untrained to_latent projection")
     args = ap.parse_args(argv)
     overrides = json.loads(args.overrides) if args.overrides else None
+    options = {"outcome_csv": args.outcome_csv, "env_csv": args.env_csv, "input": args.input,
+               "pooling": args.pooling, "latent_projection": args.latent_projection}
     run_fold(args.eid, args.run, args.label, args.seed, args.fold, args.data_dir,
              args.out_root, task=args.task, budget=args.budget, n_folds=args.n_folds,
              overrides=overrides, device=args.device, force=args.force,
-             groups_csv=args.groups, group_mode=args.group_mode)
+             groups_csv=args.groups, group_mode=args.group_mode,
+             options={k: v for k, v in options.items() if v is not None})
 
 
 if __name__ == "__main__":

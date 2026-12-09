@@ -11,6 +11,20 @@ Which weights encode: for the VAE family the best-validation checkpoint the
 trainer wrote (``vae_<rep>.pt``, the same file the Phase-1 replica
 certification exported from); for the other trainers their single checkpoint
 (final epoch, the only one they keep).
+
+Phase 1b (F6), ``options`` of ``train_and_encode``:
+- ``outcome_csv`` / ``env_csv``: the label file (id,outcome) of the objectives
+  that need one (E5b's PNS term, E9a/E9b's SupCon) and the environment file
+  (id,env) of E10b. They are passed to the trainer, which refuses to train
+  without them; in Phase 1 they were never passed and the trainers drew random
+  labels and environments.
+- ``input``: which map(s) the masked autoencoder and the conditional HVAE read
+  ("lesion", Phase 1's default, "disconnectome" or "both"); the encoding pass
+  reads the same map(s). The VAE family takes its input from the registry.
+- ``pooling`` / ``latent_projection``: the masked autoencoder's export readout.
+  Phase 1's (mean token through the untrained ``to_latent``) is refused.
+Before any latent is written, ``trained_check.assert_export_trained`` confirms
+that every parameter the exported latent depends on was updated by training.
 """
 from __future__ import annotations
 
@@ -25,12 +39,73 @@ from torch.utils.data import DataLoader
 from neurocausalpfn.data.nifti_dataset import (LesionMaskDataset,
                                                PairedLesionDisconnectomeDataset)
 from neurocausalpfn.experiments.runner import RunSpec
+from neurocausalpfn.utils.provenance import git_state
 from neurocausalpfn.utils.runtime import resolve_device
+from neurocausalpfn.utils.trained_check import assert_export_trained, example_inputs
 
 from .folds import align_to_canonical, basenames
 
 PUBLISHED_VAE_EPOCHS = 32          # the paper's cap (min 16 / max 32, early stop 4)
 CHAIN_VAE_EPOCHS = 200
+
+# Phase 1b (F6) options and the run kinds that use them
+OPTION_KINDS = {"input": ("mae", "dscm", "contrastive"),
+                "pooling": ("mae",), "latent_projection": ("mae",)}
+INPUTS = ("lesion", "disconnectome", "both")
+INPUT_CHANNEL = {"lesion": "lesion", "disconnectome": "disconnectome", "both": "both"}
+
+
+def check_options(kind: str, options: Optional[Dict]) -> Dict:
+    """The F6 options that apply to ``kind``; an input, pooling or projection
+    switch given for a kind that has none is an error, not ignored."""
+    options = {k: v for k, v in (options or {}).items() if v is not None}
+    unknown = set(options) - set(OPTION_KINDS) - {"outcome_csv", "env_csv"}
+    if unknown:
+        raise ValueError(f"unknown option(s) {sorted(unknown)}")
+    for key, kinds in OPTION_KINDS.items():
+        if key in options and kind not in kinds:
+            raise ValueError(f"option {key!r} does not apply to run kind {kind!r} "
+                             f"(only {', '.join(kinds)})")
+    if "input" in options and options["input"] not in INPUTS:
+        raise ValueError(f"input must be one of {INPUTS}, got {options['input']!r}")
+    return options
+
+
+def runner_provenance() -> Dict:
+    """This repository's commit and dirty flag, stored in every trainer cfg
+    (hence in every checkpoint) next to the main package's own."""
+    st = git_state(os.path.dirname(os.path.abspath(__file__)))
+    return {"name": "ncpfold", "git_commit": st["git_commit"], "git_dirty": st["git_dirty"],
+            "git_modified": st["git_modified"], "git_diff_md5": st["git_diff_md5"]}
+
+
+def _note(record: Optional[Dict], model, checkpoint: str, export_path: List[str]) -> None:
+    """What the fold's meta.json keeps about one trained encoder."""
+    if record is None:
+        return
+    prov = dict(getattr(model, "checkpoint_provenance", None) or {})
+    record.setdefault("encoders", []).append({
+        "checkpoint": checkpoint,
+        "trainer_seed": prov.get("seed"),
+        "epochs_planned": prov.get("epochs_planned"),
+        "epochs_completed": prov.get("epochs_completed"),
+        "git_commit": prov.get("git_commit"), "git_dirty": prov.get("git_dirty"),
+        "git_diff_md5": prov.get("git_diff_md5"),
+        "label_files": prov.get("label_files", {}),
+        "export_path_parameters": len(export_path),
+        "export_path_trained": True,
+    })
+
+
+def _check_and_note(model, ds, n_inputs: int, device, record, checkpoint: str, what: str) -> None:
+    """Refuse to encode through parameters training did not update."""
+    trained = getattr(model, "trained_parameter_names", None)
+    if trained is None:
+        raise RuntimeError(f"{what}: the trainer did not report its trained parameters; "
+                           "the main package needs its Phase 1b (F6) update")
+    inputs = example_inputs(ds, range(2), positions=tuple(range(n_inputs)), device=device)
+    path = assert_export_trained(model, inputs, trained, what)
+    _note(record, model, checkpoint, path)
 
 
 # --------------------------------------------------------------------------- #
@@ -123,7 +198,8 @@ def _release(model) -> None:
 # Trainer adapters, one per RunSpec.kind
 # --------------------------------------------------------------------------- #
 def _vae_cfg(meta: Dict, rep: str, zdim: int, seed: int, out_dir: str,
-             fold_dirs: Dict[str, str], budget: str, overrides, device: str) -> Dict:
+             fold_dirs: Dict[str, str], budget: str, overrides, device: str,
+             options: Optional[Dict] = None) -> Dict:
     from neurocausalpfn.train.train_vae import full_config
 
     if meta.get("use_daft"):
@@ -141,6 +217,9 @@ def _vae_cfg(meta: Dict, rep: str, zdim: int, seed: int, out_dir: str,
     cfg["vae"]["use_ard"] = bool(meta.get("use_ard", False))
     cfg["vae"]["use_pns"] = bool(meta.get("use_pns", False))
     cfg["vae"]["lambda_pns"] = float(meta.get("lambda_pns", 0.1))
+    if cfg["vae"]["use_pns"]:
+        cfg["outcome_csv"] = (options or {}).get("outcome_csv")   # required: no random label
+    cfg["runner"] = runner_provenance()
     _roots(cfg, fold_dirs, "lesions" if rep in ("lesion", "early_fusion") else "disconnectomes")
     return apply_overrides(apply_budget(cfg, budget), overrides)
 
@@ -151,12 +230,16 @@ def _run_vae_best(cfg: Dict, rep: str, device):
     model, _ = run_vae(cfg)
     best = os.path.join(cfg["out_dir"], f"vae_{rep}.pt")
     if os.path.exists(best):
-        state = torch.load(best, map_location=device, weights_only=False)["state_dict"]
-        model.load_state_dict(state)
+        ckpt = torch.load(best, map_location=device, weights_only=False)
+        model.load_state_dict(ckpt["state_dict"])
+        # the trained set and provenance of the weights that will encode
+        model.trained_parameter_names = frozenset(ckpt["trained_params"])
+        model.checkpoint_provenance = ckpt["provenance"]
     return model.to(device).eval()
 
 
-def _fusion_vae(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, overrides, device):
+def _fusion_vae(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, overrides, device,
+                options=None, record=None):
     meta = spec.meta
     fusion = meta.get("fusion_mode", "both")
     reps: List = []
@@ -167,10 +250,12 @@ def _fusion_vae(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, ov
                      meta.get("d_disco", meta["d_lesion"])))
     out: Dict[str, np.ndarray] = {}
     for rep, kind, sub, zdim in reps:                    # lesion first, then disco (chain order)
-        cfg = _vae_cfg(meta, rep, zdim, seed, sub, fold_dirs, budget, overrides, device)
+        cfg = _vae_cfg(meta, rep, zdim, seed, sub, fold_dirs, budget, overrides, device, options)
         model = _run_vae_best(cfg, rep, device)
         ds, names = _lesion_dataset(full_dirs, kind, cfg["data"]["resolution"], seed,
                                     binarize=(rep == "lesion"))
+        _check_and_note(model, ds, 1, device, record, f"{os.path.basename(sub)}/vae_{rep}.pt",
+                        f"{spec.label} {rep} VAE latent")
         Z = encode_dataset(lambda items: model.encode_mean(items[0]), ds,
                            cfg["vae"]["batch_size"], device)
         out[rep] = align_to_canonical(Z, names, canonical)
@@ -180,87 +265,127 @@ def _fusion_vae(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, ov
     return out
 
 
-def _vae_single(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, overrides, device):
+def _vae_single(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, overrides, device,
+                options=None, record=None):
     meta = spec.meta
     cfg = _vae_cfg(meta, "early_fusion", meta["d_lesion"], seed, out_dir, fold_dirs,
-                   budget, overrides, device)
+                   budget, overrides, device, options)
     model = _run_vae_best(cfg, "early_fusion", device)
     ds, names = _paired_dataset(full_dirs, cfg["data"]["resolution"], seed, stack_channels=True)
+    _check_and_note(model, ds, 1, device, record, "vae_early_fusion.pt",
+                    f"{spec.label} early-fusion VAE latent")
     Z = encode_dataset(lambda items: model.encode_mean(items[0]), ds,
                        cfg["vae"]["batch_size"], device)
     _release(model)
     return {"both": align_to_canonical(Z, names, canonical)}
 
 
-def _dmvae(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, overrides, device):
+def _dmvae(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, overrides, device,
+           options=None, record=None):
     from neurocausalpfn.train.train_dmvae import full_config, run_dmvae
 
     cfg = full_config()
     cfg["seed"], cfg["out_dir"], cfg["export"], cfg["device"] = seed, out_dir, False, device
     cfg["model"]["shared_dim"] = int(spec.meta["shared_dim"])
     cfg["model"]["private_dim"] = int(spec.meta["private_dim"])
+    cfg["runner"] = runner_provenance()
     _roots(cfg, fold_dirs, "lesions")
     cfg = apply_overrides(apply_budget(cfg, budget), overrides)
     model, _ = run_dmvae(cfg)
     model = model.to(device).eval()
     ds, names = _paired_dataset(full_dirs, cfg["data"]["resolution"], seed, stack_channels=False)
+    _check_and_note(model, ds, 2, device, record, "dmvae.pt", f"{spec.label} DMVAE latent")
     Z = encode_dataset(lambda items: model.encode_z(items[0], items[1]), ds,
                        cfg["train"]["batch_size"], device)
     _release(model)
     return {"both": align_to_canonical(Z, names, canonical)}
 
 
-def _contrastive(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, overrides, device):
+def _contrastive(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, overrides, device,
+                 options=None, record=None):
     from neurocausalpfn.train.train_contrastive import full_config, run_contrastive
 
+    options = options or {}
     cfg = full_config()
     cfg["seed"], cfg["out_dir"], cfg["export"], cfg["device"] = seed, out_dir, False, device
     if spec.meta.get("no_recon"):
         cfg["model"]["recon"] = False
+    cfg["outcome_csv"] = options.get("outcome_csv")        # SupCon labels: required
+    if options.get("input"):
+        cfg["data"]["input"] = options["input"]           # the trainer accepts "both" only
+    cfg["runner"] = runner_provenance()
     _roots(cfg, fold_dirs, "lesions")
     cfg = apply_overrides(apply_budget(cfg, budget), overrides)
     model, _ = run_contrastive(cfg)
     model = model.to(device).eval()
     ds, names = _paired_dataset(full_dirs, cfg["data"]["resolution"], seed, stack_channels=False)
+    _check_and_note(model, ds, 2, device, record, "contrastive.pt", f"{spec.label} contrastive Z")
     Z = encode_dataset(lambda items: model.encode_z(items[0], items[1]), ds,
                        cfg["train"]["batch_size"], device)
     _release(model)
     return {"both": align_to_canonical(Z, names, canonical)}
 
 
-def _mae(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, overrides, device):
+def _encoding_dataset(full_dirs, inp: str, resolution, seed: int, **kw):
+    """The full listing in the map(s) a single-encoder trainer read."""
+    if inp == "lesion":
+        return _lesion_dataset(full_dirs, "lesions", resolution, seed, binarize=True, **kw)
+    if inp == "disconnectome":
+        return _lesion_dataset(full_dirs, "disconnectomes", resolution, seed, binarize=False, **kw)
+    return _paired_dataset(full_dirs, resolution, seed, stack_channels=True, **kw)
+
+
+def _mae(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, overrides, device,
+         options=None, record=None):
     from neurocausalpfn.train.train_mae import full_config, run_mae
 
+    options = options or {}
     cfg = full_config()
     cfg["seed"], cfg["out_dir"], cfg["export"], cfg["device"] = seed, out_dir, False, device
     cfg["model"]["mask_ratio"] = float(spec.meta.get("mask_ratio", 0.75))
     cfg["train"]["lesion_weight"] = float(spec.meta.get("lesion_weight", 5.0))
+    for key in ("pooling", "latent_projection"):
+        if key in options:
+            cfg["model"][key] = options[key]
+    if "input" in options:
+        cfg["data"]["input"] = options["input"]
+    cfg["runner"] = runner_provenance()
     _roots(cfg, fold_dirs, "lesions")
     cfg = apply_overrides(apply_budget(cfg, budget), overrides)
     model, _ = run_mae(cfg)
     model = model.to(device).eval()
-    ds, names = _lesion_dataset(full_dirs, "lesions", cfg["data"]["resolution"], seed, binarize=True)
+    inp = cfg["data"].get("input", "lesion")
+    ds, names = _encoding_dataset(full_dirs, inp, cfg["data"]["resolution"], seed)
+    _check_and_note(model, ds, 1, device, record, "mae.pt", f"{spec.label} MAE latent")
     Z = encode_dataset(lambda items: model.encode_z(items[0]), ds, cfg["train"]["batch_size"], device)
     _release(model)
-    return {"lesion": align_to_canonical(Z, names, canonical)}
+    return {INPUT_CHANNEL[inp]: align_to_canonical(Z, names, canonical)}
 
 
-def _dscm(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, overrides, device):
+def _dscm(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, overrides, device,
+          options=None, record=None):
     from neurocausalpfn.train.train_dscm import full_config, run_dscm
 
+    options = options or {}
     cfg = full_config()
     cfg["seed"], cfg["out_dir"], cfg["export"], cfg["device"] = seed, out_dir, False, device
     cfg["model"]["multi_env"] = bool(spec.meta.get("multi_env", False))
     cfg["model"]["use_ard"] = bool(spec.meta.get("use_ard", False))
+    if cfg["model"]["multi_env"]:
+        cfg["env_csv"] = options.get("env_csv")            # required: no random environment
+    if "input" in options:
+        cfg["data"]["input"] = options["input"]
+    cfg["runner"] = runner_provenance()
     _roots(cfg, fold_dirs, "lesions")
     cfg = apply_overrides(apply_budget(cfg, budget), overrides)
     model, _ = run_dscm(cfg)
     model = model.to(device).eval()
-    ds, names = _lesion_dataset(full_dirs, "lesions", cfg["data"]["resolution"], seed,
-                                binarize=True, with_clinical=True)
+    inp = cfg["data"].get("input", "lesion")
+    ds, names = _encoding_dataset(full_dirs, inp, cfg["data"]["resolution"], seed, with_clinical=True)
+    _check_and_note(model, ds, 1, device, record, "dscm.pt", f"{spec.label} conditional HVAE latent")
     Z = encode_dataset(lambda items: model.encode_z(items[0]), ds, cfg["train"]["batch_size"], device)
     _release(model)
-    return {"lesion": align_to_canonical(Z, names, canonical)}
+    return {INPUT_CHANNEL[inp]: align_to_canonical(Z, names, canonical)}
 
 
 ADAPTERS = {"fusion_vae": _fusion_vae, "vae_single": _vae_single, "dmvae": _dmvae,
@@ -280,19 +405,30 @@ def primary_channel(codes: Dict[str, np.ndarray]) -> str:
 def train_and_encode(spec: RunSpec, seed: int, fold_dirs: Dict[str, str],
                      full_dirs: Dict[str, str], canonical_names: Sequence[str],
                      out_dir: str, budget: str = "chain",
-                     overrides: Optional[Dict] = None, device: str = "auto") -> Dict[str, np.ndarray]:
+                     overrides: Optional[Dict] = None, device: str = "auto",
+                     options: Optional[Dict] = None,
+                     record: Optional[Dict] = None) -> Dict[str, np.ndarray]:
     """Train ``spec`` on the fold's train side and return the codes of the
     whole canonical listing, one ``[n_canonical, d]`` array per channel:
     ``lesion`` / ``disconnectome`` / ``both`` (concatenation) for the
     two-encoder variants, ``both`` for single codes built from both inputs
-    (early fusion, DMVAE, contrastive), ``lesion`` for lesion-only trainers
-    (MAE, DSCM). Rows are in canonical order."""
+    (early fusion, DMVAE, contrastive), and for the MAE and DSCM the channel
+    of their ``input`` (``lesion`` by default). Rows are in canonical order.
+
+    ``options``: the Phase 1b (F6) label files and switches (module doc).
+    ``record``: if given, filled with what each trained encoder's checkpoint
+    says about its provenance (commit, epochs, label files) for meta.json."""
     if spec.kind not in ADAPTERS:
         raise ValueError(f"no per-fold adapter for run kind {spec.kind!r} ({spec.label})")
+    options = check_options(spec.kind, options)
     dev = resolve_device({"device": device})
     os.makedirs(out_dir, exist_ok=True)
+    if record is not None:
+        record["options"] = dict(options)
+        record["runner"] = runner_provenance()
     codes = ADAPTERS[spec.kind](spec, seed, dict(fold_dirs), dict(full_dirs), list(canonical_names),
-                                out_dir, budget, copy.deepcopy(overrides) if overrides else None, dev)
+                                out_dir, budget, copy.deepcopy(overrides) if overrides else None, dev,
+                                options=options, record=record)
     for ch, Z in codes.items():
         if Z.shape[0] != len(canonical_names):
             raise RuntimeError(f"{ch}: encoded {Z.shape[0]} rows for {len(canonical_names)} files")
