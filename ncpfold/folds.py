@@ -169,6 +169,63 @@ def file_md5(path: str) -> str:
     return h.hexdigest()
 
 
+# --------------------------------------------------------------------------- #
+# Amendment A5 (Phase 1b): validation pseudo-fold k is kept out of fold k's
+# encoder training set, so validation latents are out of sample.
+# --------------------------------------------------------------------------- #
+A5_RULE = ("validation pseudo-fold k (never-tested images whose patient id has "
+           "sha1 mod n_folds = k, as the validation scorer's extras_folds) "
+           "removed from fold k's encoder training set")
+
+
+def validation_images(names: Sequence[str], groups=None, fold_table=None) -> np.ndarray:
+    """True for the never-tested (validation) images: rows whose ``fold`` is
+    -1 in a fold table; with a plain group table, a later acquisition or a
+    member of a group without a rank-0 image (the scorer's ``extras_mask``)."""
+    if fold_table is not None:
+        return np.array([fold_table[nm][2] < 0 for nm in names], dtype=bool)
+    if groups is None:
+        raise ValueError("the validation images need a group table or a fold table")
+    fold_of = getattr(groups, "folds", None)
+    if fold_of is not None:
+        return np.array([fold_of.get(nm, 0) < 0 for nm in names], dtype=bool)
+    has_rank0: Dict[str, bool] = {}
+    for nm in names:
+        g, rank = groups.get(nm, (f"__solo__{nm}", 0))
+        has_rank0[g] = has_rank0.get(g, False) or rank == 0
+    return np.array([groups.get(nm, (f"__solo__{nm}", 0))[1] > 0
+                     or not has_rank0[groups.get(nm, (f"__solo__{nm}", 0))[0]] for nm in names], dtype=bool)
+
+
+def validation_pseudo_folds(names: Sequence[str], n_folds: int = N_FOLDS, groups=None,
+                            fold_table=None) -> np.ndarray:
+    """Pseudo-fold of every image (-1 = not a validation image). Pseudo-fold
+    k holds the validation images whose patient (group) id hashes to k, the
+    rule of the validation scorer (``extras_folds``: sha1 of the group id, mod
+    the number of folds), so a patient's images share one pseudo-fold."""
+    import hashlib
+
+    mask = validation_images(names, groups=groups, fold_table=fold_table)
+    table = fold_table if fold_table is not None else groups
+
+    def unit(nm):
+        return str(table[nm][0]) if table is not None and nm in table else nm
+
+    out = np.full(len(names), -1, dtype=int)
+    for i in np.flatnonzero(mask):
+        out[i] = int(hashlib.sha1(unit(names[i]).encode()).hexdigest(), 16) % n_folds
+    return out
+
+
+def held_out_record(names: Sequence[str], held_idx: Sequence[int], fold: int) -> Dict:
+    """What every checkpoint's provenance keeps about the A5 hold-out."""
+    import hashlib
+
+    files = sorted(names[i] for i in held_idx)
+    return {"amendment": "A5", "rule": A5_RULE, "fold": int(fold), "n": len(files),
+            "files_sha1": hashlib.sha1("\n".join(files).encode()).hexdigest(), "files": files}
+
+
 def modality_dirs(data_dir: str) -> Dict[str, str]:
     """``{"lesions": <dir>, "disconnectomes": <dir>}`` under a tier folder such
     as ``data/Full data``."""
@@ -222,7 +279,8 @@ def _relink(dst: str, src_by_name: Dict[str, str], names: Sequence[str]) -> None
 def make_fold_dirs(fold_root: str, dirs: Dict[str, str], canonical: Sequence[str],
                    fold: int, n_folds: int = N_FOLDS, groups=None,
                    mode: str = "giles", fold_table=None,
-                   fold_table_md5: Optional[str] = None) -> Dict[str, object]:
+                   fold_table_md5: Optional[str] = None,
+                   hold_out_validation: bool = False) -> Dict[str, object]:
     """Create (idempotently) ``fold_root/fold{K}/{lesions,disconnectomes}`` with
     symlinks to the train-side files of fold K, for both modalities.
 
@@ -237,6 +295,18 @@ def make_fold_dirs(fold_root: str, dirs: Dict[str, str], canonical: Sequence[str
     tr_idx, te_idx = fold_indices(len(names), fold, n_folds, names=names, groups=groups, mode=mode,
                                   fold_table=fold_table)
     train_names = [names[i] for i in tr_idx]
+    held_out = None
+    if hold_out_validation:
+        # amendment A5: the encoder of fold K does not train on pseudo-fold K;
+        # the stored fold (tr_idx/te_idx, what the scorer uses) is unchanged
+        pseudo = validation_pseudo_folds(names, n_folds, groups=groups, fold_table=fold_table)
+        held = [int(i) for i in tr_idx if pseudo[i] == fold]
+        absent = [int(i) for i in np.flatnonzero(pseudo == fold) if int(i) not in set(tr_idx.tolist())]
+        if absent:
+            raise ValueError(f"{len(absent)} images of pseudo-fold {fold} are not on fold {fold}'s training side")
+        held_set = set(held)
+        train_names = [names[i] for i in tr_idx if int(i) not in held_set]
+        held_out = held_out_record(names, held, fold)
 
     made = {}
     for kind, src in dirs.items():
@@ -255,10 +325,14 @@ def make_fold_dirs(fold_root: str, dirs: Dict[str, str], canonical: Sequence[str
                 "grouped": groups is not None or fold_table is not None,
                 "group_mode": mode if groups is not None else None,
                 "fold_source": fold_source(groups, fold_table),
-                "fold_table_md5": fold_table_md5}
+                "fold_table_md5": fold_table_md5,
+                "encoder_train": len(train_names),
+                "held_out": ({k: v for k, v in held_out.items() if k != "files"}
+                             if held_out is not None else None)}
     with open(os.path.join(fold_root, f"fold{fold}", "manifest.json"), "w") as f:
         json.dump(manifest, f)
-    return {"dirs": made, "tr_idx": tr_idx, "te_idx": te_idx, "files": names}
+    return {"dirs": made, "tr_idx": tr_idx, "te_idx": te_idx, "files": names,
+            "held_out": held_out, "encoder_train_names": train_names}
 
 
 def fold_source(groups=None, fold_table=None) -> str:

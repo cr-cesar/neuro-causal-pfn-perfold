@@ -32,7 +32,7 @@ from typing import Optional
 
 import numpy as np
 
-from .catalogue import find_run
+from .catalogue import PHASE1B_EIDS, find_run
 from .encoders import primary_channel, train_and_encode
 from .folds import (N_FOLDS, file_md5, fold_source, list_images, load_fold_table,
                     load_groups, make_fold_dirs, modality_dirs, task_dir)
@@ -42,13 +42,24 @@ def run_fold(eid: str, run, label, seed: int, fold: int, data_dir: str, out_root
              task: str = "disconnectome", budget: str = "chain", n_folds: int = N_FOLDS,
              overrides=None, device: str = "auto", force: bool = False,
              groups_csv: Optional[str] = None, group_mode: str = "giles",
-             options: Optional[dict] = None, fold_table_csv: Optional[str] = None) -> str:
+             options: Optional[dict] = None, fold_table_csv: Optional[str] = None,
+             hold_out_validation: Optional[bool] = None) -> str:
+    """``hold_out_validation`` (amendment A5): keep validation pseudo-fold K
+    out of fold K's encoder training set. None (the default) applies it to
+    every Phase 1b run (catalogue.PHASE1B_EIDS) and not to the Phase 1 study,
+    whose folds stay as they ran."""
     spec = find_run(eid, run=run, label=label)
+    if hold_out_validation is None:
+        hold_out_validation = eid in PHASE1B_EIDS
     if groups_csv and fold_table_csv:
         sys.exit("--groups and --fold-table are exclusive: the table already fixes the folds")
     groups = load_groups(groups_csv)
     fold_table = load_fold_table(fold_table_csv)
     table_md5 = file_md5(fold_table_csv) if fold_table_csv else None
+    if hold_out_validation and groups is None and fold_table is None:
+        sys.exit(f"{eid}: amendment A5 holds out the validation pseudo-folds, which needs "
+                 "--fold-table (or --groups with the fold table); pass one, or "
+                 "--hold-out-validation off to train without A5")
     dirs = modality_dirs(data_dir)
     canonical_paths = list_images(task_dir(dirs, task))
     if not canonical_paths:
@@ -63,23 +74,31 @@ def run_fold(eid: str, run, label, seed: int, fold: int, data_dir: str, out_root
 
     # table folds live in their own root, so they never overwrite the
     # symlink folders of KFold/group folds built under the same out-root
-    fold_root = os.path.join(out_root, "folds_table" if fold_table is not None else "folds")
+    # A5 folders hold a different training set, so they get their own root too
+    fold_root = os.path.join(out_root, ("folds_table" if fold_table is not None else "folds")
+                             + ("_a5" if hold_out_validation else ""))
     fold_info = make_fold_dirs(fold_root, dirs, canonical_paths, fold, n_folds,
                                groups=groups, mode=group_mode, fold_table=fold_table,
-                               fold_table_md5=table_md5)
+                               fold_table_md5=table_md5, hold_out_validation=hold_out_validation)
+    held_out = fold_info["held_out"]
     tr_idx, te_idx, names = fold_info["tr_idx"], fold_info["te_idx"], fold_info["files"]
     source = fold_source(groups, fold_table)
     protocol = {"table": f"fold table (md5 {table_md5})", "groups": f"group-aware ({group_mode})",
                 "kfold": "image-level"}[source]
     print(f"{eid} {spec.label} seed {seed} fold {fold}/{n_folds}: "
-          f"{len(tr_idx)} train / {len(te_idx)} test | {protocol} folds | kind {spec.kind} | budget {budget}")
+          f"{len(tr_idx)} train / {len(te_idx)} test | {protocol} folds | kind {spec.kind} | budget {budget}"
+          + (f" | A5: {held_out['n']} validation images of pseudo-fold {fold} kept out of the encoder"
+             if held_out is not None else " | A5 off"))
 
     t0 = time.time()
     trainer_seed = 1000 * seed + fold
-    record = {"trainer_seed": trainer_seed}
+    record = {"trainer_seed": trainer_seed,
+              "held_out": ({k: v for k, v in held_out.items() if k != "files"}
+                           if held_out is not None else None)}
     codes = train_and_encode(spec, trainer_seed, fold_info["dirs"], dirs, names,
                              os.path.join(var_dir, f"fold{fold}"), budget=budget,
-                             overrides=overrides, device=device, options=options, record=record)
+                             overrides=overrides, device=device, options=options, record=record,
+                             held_out=held_out)
     primary = primary_channel(codes)
     # Every channel is kept under its own folder; "folds/" holds the primary
     # one (the channel the Phase-1 leaderboard certified: disconnectome when
@@ -147,6 +166,10 @@ def main(argv=None):
                     help="filename,group,rank,fold CSV: use the stored folds (fold column; "
                          "-1 = never tested) instead of recomputing them; excludes --groups")
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--hold-out-validation", default="auto", choices=["auto", "on", "off"],
+                    help="amendment A5: keep validation pseudo-fold K out of fold K's encoder "
+                         "training set; auto = on for the Phase 1b runs (E13a, V6-V9), off for "
+                         "the Phase 1 study")
     ap.add_argument("--outcome-csv", default=None,
                     help="id,outcome CSV: the label of E5b (PNS) and E9a/E9b (SupCon); required by them")
     ap.add_argument("--env-csv", default=None,
@@ -173,7 +196,8 @@ def main(argv=None):
              overrides=overrides, device=args.device, force=args.force,
              groups_csv=args.groups, group_mode=args.group_mode,
              options={k: v for k, v in options.items() if v is not None},
-             fold_table_csv=args.fold_table)
+             fold_table_csv=args.fold_table,
+             hold_out_validation={"auto": None, "on": True, "off": False}[args.hold_out_validation])
 
 
 if __name__ == "__main__":

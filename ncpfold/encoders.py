@@ -35,6 +35,7 @@ that every parameter the exported latent depends on was updated by training.
 """
 from __future__ import annotations
 
+import contextvars
 import copy
 import os
 from typing import Callable, Dict, List, Optional, Sequence
@@ -88,6 +89,20 @@ def runner_provenance() -> Dict:
             "git_modified": st["git_modified"], "git_diff_md5": st["git_diff_md5"]}
 
 
+# amendment A5: the images held out of this fold's encoder, set by
+# train_and_encode for the duration of one call and written into every
+# trainer config, hence (main package utils.provenance) into every checkpoint
+_HELD_OUT: "contextvars.ContextVar[Optional[Dict]]" = contextvars.ContextVar("held_out", default=None)
+
+
+def _stamp(cfg: Dict) -> None:
+    """This repository's provenance and, under A5, the held-out images."""
+    cfg["runner"] = runner_provenance()
+    held = _HELD_OUT.get()
+    if held is not None:
+        cfg["held_out"] = dict(held)
+
+
 def _note(record: Optional[Dict], model, checkpoint: str, export_path: List[str]) -> None:
     """What the fold's meta.json keeps about one trained encoder."""
     if record is None:
@@ -101,6 +116,7 @@ def _note(record: Optional[Dict], model, checkpoint: str, export_path: List[str]
         "git_commit": prov.get("git_commit"), "git_dirty": prov.get("git_dirty"),
         "git_diff_md5": prov.get("git_diff_md5"),
         "label_files": prov.get("label_files", {}),
+        "held_out_in_checkpoint": (prov.get("held_out") or {}).get("n"),   # A5, None when off
         "export_path_parameters": len(export_path),
         "export_path_trained": True,
     })
@@ -237,7 +253,7 @@ def _vae_cfg(meta: Dict, rep: str, zdim: int, seed: int, out_dir: str,
     cfg["vae"]["lambda_pns"] = float(meta.get("lambda_pns", 0.1))
     if cfg["vae"]["use_pns"]:
         cfg["outcome_csv"] = (options or {}).get("outcome_csv")   # required: no random label
-    cfg["runner"] = runner_provenance()
+    _stamp(cfg)
     _roots(cfg, fold_dirs, "lesions" if rep in ("lesion", "early_fusion") else "disconnectomes")
     return apply_overrides(apply_budget(cfg, budget), overrides)
 
@@ -306,7 +322,7 @@ def _dmvae(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, overrid
     cfg["seed"], cfg["out_dir"], cfg["export"], cfg["device"] = seed, out_dir, False, device
     cfg["model"]["shared_dim"] = int(spec.meta["shared_dim"])
     cfg["model"]["private_dim"] = int(spec.meta["private_dim"])
-    cfg["runner"] = runner_provenance()
+    _stamp(cfg)
     _roots(cfg, fold_dirs, "lesions")
     cfg = apply_overrides(apply_budget(cfg, budget), overrides)
     model, _ = run_dmvae(cfg)
@@ -331,7 +347,7 @@ def _contrastive(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, o
     cfg["outcome_csv"] = options.get("outcome_csv")        # SupCon labels: required
     if options.get("input"):
         cfg["data"]["input"] = options["input"]           # the trainer accepts "both" only
-    cfg["runner"] = runner_provenance()
+    _stamp(cfg)
     _roots(cfg, fold_dirs, "lesions")
     cfg = apply_overrides(apply_budget(cfg, budget), overrides)
     model, _ = run_contrastive(cfg)
@@ -367,7 +383,7 @@ def _mae(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, overrides
             cfg["model"][key] = options[key]
     if "input" in options:
         cfg["data"]["input"] = options["input"]
-    cfg["runner"] = runner_provenance()
+    _stamp(cfg)
     _roots(cfg, fold_dirs, "lesions")
     cfg = apply_overrides(apply_budget(cfg, budget), overrides)
     model, _ = run_mae(cfg)
@@ -393,7 +409,7 @@ def _dscm(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, override
         cfg["env_csv"] = options.get("env_csv")            # required: no random environment
     if "input" in options:
         cfg["data"]["input"] = options["input"]
-    cfg["runner"] = runner_provenance()
+    _stamp(cfg)
     _roots(cfg, fold_dirs, "lesions")
     cfg = apply_overrides(apply_budget(cfg, budget), overrides)
     model, _ = run_dscm(cfg)
@@ -435,7 +451,7 @@ def _predict(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, overr
     cfg["label_columns"] = list(spec.meta.get("label_columns", ["nihss"]))
     cfg["model"]["zdim"] = int(spec.meta.get("zdim", 50))
     cfg["data"]["disconnectome_root"] = fold_dirs["disconnectomes"]
-    cfg["runner"] = runner_provenance()
+    _stamp(cfg)
     cfg = apply_overrides(cfg, overrides)
     _phase1b_epochs(cfg, spec.meta, overrides)
     model, _ = run_predict(cfg)
@@ -468,7 +484,7 @@ def _yaware(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, overri
         cfg["loss"]["rebuild_weight"] = rw if rw == "init" else float(rw)
     cfg["data"]["lesion_root"] = fold_dirs["lesions"]
     cfg["data"]["disconnectome_root"] = fold_dirs["disconnectomes"]
-    cfg["runner"] = runner_provenance()
+    _stamp(cfg)
     cfg = apply_overrides(cfg, overrides)
     _phase1b_epochs(cfg, spec.meta, overrides)
     model, _ = run_yaware(cfg)
@@ -500,7 +516,7 @@ def _mae_pca(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, overr
                          "pooling": m.get("pooling", "flatten"),
                          "latent_projection": bool(m.get("latent_projection", False))})
     cfg["train"].update({"loss": m.get("loss", "mse"), "keep": m.get("keep", "best")})
-    cfg["runner"] = runner_provenance()
+    _stamp(cfg)
     _roots(cfg, fold_dirs, "disconnectomes")
     cfg = apply_overrides(cfg, overrides)
     _phase1b_epochs(cfg, m, overrides)
@@ -546,7 +562,8 @@ def train_and_encode(spec: RunSpec, seed: int, fold_dirs: Dict[str, str],
                      out_dir: str, budget: str = "chain",
                      overrides: Optional[Dict] = None, device: str = "auto",
                      options: Optional[Dict] = None,
-                     record: Optional[Dict] = None) -> Dict[str, np.ndarray]:
+                     record: Optional[Dict] = None,
+                     held_out: Optional[Dict] = None) -> Dict[str, np.ndarray]:
     """Train ``spec`` on the fold's train side and return the codes of the
     whole canonical listing, one ``[n_canonical, d]`` array per channel:
     ``lesion`` / ``disconnectome`` / ``both`` (concatenation) for the
@@ -565,9 +582,13 @@ def train_and_encode(spec: RunSpec, seed: int, fold_dirs: Dict[str, str],
     if record is not None:
         record["options"] = dict(options)
         record["runner"] = runner_provenance()
-    codes = ADAPTERS[spec.kind](spec, seed, dict(fold_dirs), dict(full_dirs), list(canonical_names),
-                                out_dir, budget, copy.deepcopy(overrides) if overrides else None, dev,
-                                options=options, record=record)
+    token = _HELD_OUT.set(held_out)
+    try:
+        codes = ADAPTERS[spec.kind](spec, seed, dict(fold_dirs), dict(full_dirs), list(canonical_names),
+                                    out_dir, budget, copy.deepcopy(overrides) if overrides else None, dev,
+                                    options=options, record=record)
+    finally:
+        _HELD_OUT.reset(token)
     for ch, Z in codes.items():
         if Z.shape[0] != len(canonical_names):
             raise RuntimeError(f"{ch}: encoded {Z.shape[0]} rows for {len(canonical_names)} files")
