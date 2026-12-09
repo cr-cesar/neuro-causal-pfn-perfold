@@ -34,17 +34,21 @@ import numpy as np
 
 from .catalogue import find_run
 from .encoders import primary_channel, train_and_encode
-from .folds import (N_FOLDS, list_images, load_groups, make_fold_dirs,
-                    modality_dirs, task_dir)
+from .folds import (N_FOLDS, file_md5, fold_source, list_images, load_fold_table,
+                    load_groups, make_fold_dirs, modality_dirs, task_dir)
 
 
 def run_fold(eid: str, run, label, seed: int, fold: int, data_dir: str, out_root: str,
              task: str = "disconnectome", budget: str = "chain", n_folds: int = N_FOLDS,
              overrides=None, device: str = "auto", force: bool = False,
              groups_csv: Optional[str] = None, group_mode: str = "giles",
-             options: Optional[dict] = None) -> str:
+             options: Optional[dict] = None, fold_table_csv: Optional[str] = None) -> str:
     spec = find_run(eid, run=run, label=label)
+    if groups_csv and fold_table_csv:
+        sys.exit("--groups and --fold-table are exclusive: the table already fixes the folds")
     groups = load_groups(groups_csv)
+    fold_table = load_fold_table(fold_table_csv)
+    table_md5 = file_md5(fold_table_csv) if fold_table_csv else None
     dirs = modality_dirs(data_dir)
     canonical_paths = list_images(task_dir(dirs, task))
     if not canonical_paths:
@@ -57,10 +61,16 @@ def run_fold(eid: str, run, label, seed: int, fold: int, data_dir: str, out_root
         print(f"exists, skipping: {npz_path}")
         return npz_path
 
-    fold_info = make_fold_dirs(os.path.join(out_root, "folds"), dirs, canonical_paths, fold, n_folds,
-                               groups=groups, mode=group_mode)
+    # table folds live in their own root, so they never overwrite the
+    # symlink folders of KFold/group folds built under the same out-root
+    fold_root = os.path.join(out_root, "folds_table" if fold_table is not None else "folds")
+    fold_info = make_fold_dirs(fold_root, dirs, canonical_paths, fold, n_folds,
+                               groups=groups, mode=group_mode, fold_table=fold_table,
+                               fold_table_md5=table_md5)
     tr_idx, te_idx, names = fold_info["tr_idx"], fold_info["te_idx"], fold_info["files"]
-    protocol = f"group-aware ({group_mode})" if groups is not None else "image-level"
+    source = fold_source(groups, fold_table)
+    protocol = {"table": f"fold table (md5 {table_md5})", "groups": f"group-aware ({group_mode})",
+                "kfold": "image-level"}[source]
     print(f"{eid} {spec.label} seed {seed} fold {fold}/{n_folds}: "
           f"{len(tr_idx)} train / {len(te_idx)} test | {protocol} folds | kind {spec.kind} | budget {budget}")
 
@@ -81,7 +91,8 @@ def run_fold(eid: str, run, label, seed: int, fold: int, data_dir: str, out_root
         for target in targets:
             _write_fold(target, Z, tr_idx, te_idx, names, fold, n_folds, eid, spec, seed,
                         budget, task, channel, channel == primary,
-                        group_mode if groups is not None else None, training=record)
+                        group_mode if groups is not None else None, training=record,
+                        fold_source=source, fold_table_md5=table_md5)
     Zp = codes[primary]
     print(f"wrote {npz_path} [{primary}]  Ztr{Zp[tr_idx].shape} Zte{Zp[te_idx].shape}  "
           f"channels {sorted(codes)}  ({(time.time() - t0) / 3600:.2f} h)")
@@ -92,16 +103,19 @@ CHANNEL_DIRS = {"disconnectome": "folds_disco", "lesion": "folds_lesion", "both"
 
 
 def _write_fold(folder, Z, tr_idx, te_idx, names, fold, n_folds, eid, spec, seed,
-                budget, task, channel, is_primary, group_mode=None, training=None):
+                budget, task, channel, is_primary, group_mode=None, training=None,
+                fold_source="kfold", fold_table_md5=None):
     os.makedirs(folder, exist_ok=True)
     np.savez(os.path.join(folder, f"fold{fold}.npz"), Ztr=Z[tr_idx], Zte=Z[te_idx],
              tr_idx=tr_idx, te_idx=te_idx, files=np.array(names), fold=fold, n_folds=n_folds,
              dim=Z.shape[1], eid=np.array(eid), label=np.array(spec.label), seed=seed,
              budget=np.array(budget), task=np.array(task), channel=np.array(channel),
-             group_mode=np.array(group_mode or "none"))
+             group_mode=np.array(group_mode or "none"), fold_source=np.array(fold_source),
+             fold_table_md5=np.array(fold_table_md5 or ""))
     meta = {"eid": eid, "label": spec.label, "kind": spec.kind, "seed": seed,
             "budget": budget, "task": task, "n_folds": n_folds, "dim": int(Z.shape[1]),
             "channel": channel, "primary": bool(is_primary), "group_mode": group_mode,
+            "fold_source": fold_source, "fold_table_md5": fold_table_md5,
             "meta": {k: (list(v) if isinstance(v, tuple) else v) for k, v in spec.meta.items()}}
     if training is not None:
         meta["training"] = training
@@ -129,6 +143,9 @@ def main(argv=None):
     ap.add_argument("--groups", default=None,
                     help="filename,group,rank CSV for group-aware folds (kept outside git)")
     ap.add_argument("--group-mode", default="giles", choices=["giles", "strict"])
+    ap.add_argument("--fold-table", default=None,
+                    help="filename,group,rank,fold CSV: use the stored folds (fold column; "
+                         "-1 = never tested) instead of recomputing them; excludes --groups")
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--outcome-csv", default=None,
                     help="id,outcome CSV: the label of E5b (PNS) and E9a/E9b (SupCon); required by them")
@@ -149,7 +166,8 @@ def main(argv=None):
              args.out_root, task=args.task, budget=args.budget, n_folds=args.n_folds,
              overrides=overrides, device=args.device, force=args.force,
              groups_csv=args.groups, group_mode=args.group_mode,
-             options={k: v for k, v in options.items() if v is not None})
+             options={k: v for k, v in options.items() if v is not None},
+             fold_table_csv=args.fold_table)
 
 
 if __name__ == "__main__":
