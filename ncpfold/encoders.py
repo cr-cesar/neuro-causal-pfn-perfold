@@ -213,6 +213,15 @@ def _vae_cfg(meta: Dict, rep: str, zdim: int, seed: int, out_dir: str,
     cfg["vae"]["zdim"] = int(zdim)
     cfg["vae"]["backbone"] = meta.get("backbone", "resnet")
     cfg["vae"]["w_dice"] = 1.0 if rep == "disconnectome" else float(meta.get("w_dice", 1.0))
+    # E13a (E1-bin, Phase 1b V1): the contour term on the binarised
+    # disconnectome, the KL weight and the post-warm-up checkpoint choice, set
+    # only when the variant pins them, so every earlier variant is unchanged
+    if rep == "disconnectome" and meta.get("disco_contour"):
+        cfg["vae"]["disco_contour"] = float(meta["disco_contour"])
+    if "beta_max" in meta:
+        cfg["vae"]["beta_max"] = float(meta["beta_max"])
+    if "select_after_warmup" in meta:
+        cfg["vae"]["select_after_warmup"] = bool(meta["select_after_warmup"])
     cfg["vae"]["use_daft"] = False
     cfg["vae"]["use_ard"] = bool(meta.get("use_ard", False))
     cfg["vae"]["use_pns"] = bool(meta.get("use_pns", False))
