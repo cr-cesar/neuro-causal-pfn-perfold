@@ -151,6 +151,11 @@ def main(argv=None):
                     help="id,outcome CSV: the label of E5b (PNS) and E9a/E9b (SupCon); required by them")
     ap.add_argument("--env-csv", default=None,
                     help="id,env CSV: the environment of E10b; required by it")
+    ap.add_argument("--label-csv", default=None,
+                    help="id,nihss[,age] CSV: the labels of the Phase 1b runs V6, V7, V8; required by them")
+    ap.add_argument("--rebuild-weight", default=None,
+                    help="V8 only: the 1:1 weight frozen from the pilot, or 'init' (default) "
+                         "to compute it at initialisation in this fold")
     ap.add_argument("--input", default=None, choices=["lesion", "disconnectome", "both"],
                     help="map(s) read by the MAE (E9c) and conditional HVAE (E10a-c); default lesion")
     ap.add_argument("--pooling", default=None, choices=["mean", "flatten"],
@@ -161,6 +166,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
     overrides = json.loads(args.overrides) if args.overrides else None
     options = {"outcome_csv": args.outcome_csv, "env_csv": args.env_csv, "input": args.input,
+               "label_csv": args.label_csv, "rebuild_weight": args.rebuild_weight,
                "pooling": args.pooling, "latent_projection": args.latent_projection}
     run_fold(args.eid, args.run, args.label, args.seed, args.fold, args.data_dir,
              args.out_root, task=args.task, budget=args.budget, n_folds=args.n_folds,

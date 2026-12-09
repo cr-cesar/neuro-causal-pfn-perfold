@@ -45,8 +45,10 @@ STUDY_EIDS: List[str] = [
 ]
 # Phase 1b runs, kept apart from the Phase 1 study so its plan and leaderboard
 # do not change. Each id is a registry experiment that find_run/run_fold accept.
-#   V1 = E13a (E1-bin), run with the 32-epoch ``published`` budget.
-PHASE1B_EIDS: List[str] = ["E13a"]
+#   V1 = E13a (E1-bin), run with the 32-epoch ``published`` budget;
+#   V6 (P1, NIHSS prediction), V7 (y-aware contrastive), V8 (V7 + rebuild),
+#   V9 (masked autoencoder + per-fold PCA readout): 32 epochs from the registry.
+PHASE1B_EIDS: List[str] = ["E13a", "V6", "V7", "V8", "V9"]
 EXCLUDED_EIDS = {"E0": "replica builtins", "E8": "needs clinical CSV",
                  "E5c": "needs clinical CSV", "E12": "Phase 2 (not an encoder)"}
 
