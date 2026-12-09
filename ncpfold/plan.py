@@ -47,6 +47,10 @@ def main(argv=None):
                     help="emit one job per fold (-t K) instead of one array per variant: Myriad "
                          "throttles array tasks (hqw) harder than independent jobs")
     ap.add_argument("--h-rt", default=None, help="wall-clock per fold job, e.g. 6:0:0 (published budget: 1:30:0)")
+    ap.add_argument("--outcome-csv", default=None,
+                    help="id,outcome CSV passed to every job (required by E5b, E9a, E9b)")
+    ap.add_argument("--env-csv", default=None,
+                    help="id,env CSV passed to every job (required by E10b)")
     args = ap.parse_args(argv)
 
     rows = plan_rows(args.eids or STUDY_EIDS, args.seeds, args.budget, args.n_folds)
@@ -60,6 +64,10 @@ def main(argv=None):
                     # GROUP_TABLE, never GROUPS: bash overrides an exported GROUPS
                     # with the caller's numeric group ids inside the job shell
                     env += f",GROUP_TABLE={shlex.quote(args.groups)},GROUP_MODE={args.group_mode}"
+                if args.outcome_csv:
+                    env += f",OUTCOME_CSV={shlex.quote(args.outcome_csv)}"
+                if args.env_csv:
+                    env += f",ENV_CSV={shlex.quote(args.env_csv)}"
                 hrt = f"-l h_rt={args.h_rt} " if args.h_rt else ""
                 if args.independent:
                     for k in range(1, args.n_folds + 1):

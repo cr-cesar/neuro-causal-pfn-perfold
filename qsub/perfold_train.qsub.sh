@@ -13,6 +13,11 @@
 # (labels contain commas, which qsub -v cannot carry). Re-running a finished
 # fold is a no-op: the fold npz is skipped unless FORCE=1.
 #
+# Phase 1b (F6): OUTCOME_CSV=<id,outcome csv> is required by E5b, E9a and E9b,
+# ENV_CSV=<id,env csv> by E10b (those trainers stop without them; Phase 1 drew
+# random labels). INPUT=lesion|disconnectome|both (MAE, conditional HVAE),
+# POOLING=mean|flatten and LATENT_PROJECTION=0 (MAE) are the optional switches.
+#
 # Wall clock: a chain-budget fold trains up to two 200-epoch VAEs (~2.5 h on
 # A100, ~5 h for resnet50) plus the encoding pass; 8 h covers every variant on
 # A100. On V100 nodes chain-budget resnet50 folds need 12 h: raise h_rt or pin
@@ -48,7 +53,13 @@ if [ -n "$GT" ]; then
     [ -f "$GT" ] || { echo "group table not found: $GT"; exit 1; }
     EXTRA+=(--groups "$GT" --group-mode "${GROUP_MODE:-giles}")
 fi
+if [ -n "${OUTCOME_CSV:-}" ]; then EXTRA+=(--outcome-csv "$OUTCOME_CSV"); fi
+if [ -n "${ENV_CSV:-}" ]; then EXTRA+=(--env-csv "$ENV_CSV"); fi
+if [ -n "${INPUT:-}" ]; then EXTRA+=(--input "$INPUT"); fi
+if [ -n "${POOLING:-}" ]; then EXTRA+=(--pooling "$POOLING"); fi
+if [ "${LATENT_PROJECTION:-1}" = "0" ]; then EXTRA+=(--no-latent-projection); fi
 echo "fold $FOLD | group table: ${GT:-none (image-level folds)} | mode ${GROUP_MODE:-giles}"
+echo "labels: ${OUTCOME_CSV:-none} | environments: ${ENV_CSV:-none} | input: ${INPUT:-default} | pooling: ${POOLING:-default}"
 
 python -m ncpfold.perfold --eid "$EID" --run "$RUN" --seed "$SEED" --fold "$FOLD" \
     --data-dir "$DATA_DIR" --out-root "$OUT" --task "$TASK" --budget "$BUDGET" \
