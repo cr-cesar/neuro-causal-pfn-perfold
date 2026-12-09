@@ -23,6 +23,13 @@ Phase 1b (F6), ``options`` of ``train_and_encode``:
   reads the same map(s). The VAE family takes its input from the registry.
 - ``pooling`` / ``latent_projection``: the masked autoencoder's export readout.
   Phase 1's (mean token through the untrained ``to_latent``) is refused.
+- ``label_csv``: the Phase 1b label file (id, nihss[, age]) of V6, V7, V8;
+  required by them; images without the needed labels are left out of
+  training (and still encoded).
+- ``rebuild_weight``: V8's frozen 1 : 1 weight from the pilot, or "init" (the
+  default) to compute it at initialisation in this fold.
+Phase 1b runs (kinds ``predict``, ``yaware``, ``mae_pca``) take their epochs
+from the registry (32), whatever the budget.
 Before any latent is written, ``trained_check.assert_export_trained`` confirms
 that every parameter the exported latent depends on was updated by training.
 """
@@ -50,7 +57,9 @@ CHAIN_VAE_EPOCHS = 200
 
 # Phase 1b (F6) options and the run kinds that use them
 OPTION_KINDS = {"input": ("mae", "dscm", "contrastive"),
-                "pooling": ("mae",), "latent_projection": ("mae",)}
+                "pooling": ("mae",), "latent_projection": ("mae",),
+                "label_csv": ("predict", "yaware"), "rebuild_weight": ("yaware",)}
+PHASE1B_KINDS = ("predict", "yaware", "mae_pca")
 INPUTS = ("lesion", "disconnectome", "both")
 INPUT_CHANNEL = {"lesion": "lesion", "disconnectome": "disconnectome", "both": "both"}
 
@@ -397,8 +406,129 @@ def _dscm(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, override
     return {INPUT_CHANNEL[inp]: align_to_canonical(Z, names, canonical)}
 
 
+# --------------------------------------------------------------------------- #
+# Phase 1b runs that replace E1-bin's objective (V6, V7, V8, V9)
+# --------------------------------------------------------------------------- #
+def _phase1b_epochs(cfg: Dict, meta: Dict, overrides) -> None:
+    """The registry's epochs (32), whatever the budget; smoke overrides win."""
+    cfg["train"]["epochs"] = int(meta.get("epochs", 32))
+    if overrides and "epochs" in overrides:
+        cfg["train"]["epochs"] = int(overrides["epochs"])
+
+
+def _disco_dataset(full_dirs, resolution):
+    from neurocausalpfn.phase1b.data import Phase1bMaps
+
+    ds = Phase1bMaps(full_dirs["disconnectomes"], tuple(resolution))
+    return ds, basenames(ds.disco_paths)
+
+
+def _predict(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, overrides, device,
+             options=None, record=None):
+    """V6: E1-bin's encoder trained only to predict the standardised NIHSS."""
+    from neurocausalpfn.phase1b.train_predict import full_config, run_predict
+
+    options = options or {}
+    cfg = full_config()
+    cfg["seed"], cfg["out_dir"], cfg["device"] = seed, out_dir, device
+    cfg["label_csv"] = options.get("label_csv")            # required: no random label
+    cfg["label_columns"] = list(spec.meta.get("label_columns", ["nihss"]))
+    cfg["model"]["zdim"] = int(spec.meta.get("zdim", 50))
+    cfg["data"]["disconnectome_root"] = fold_dirs["disconnectomes"]
+    cfg["runner"] = runner_provenance()
+    cfg = apply_overrides(cfg, overrides)
+    _phase1b_epochs(cfg, spec.meta, overrides)
+    model, _ = run_predict(cfg)
+    model = model.to(device).eval()
+    ds, names = _disco_dataset(full_dirs, cfg["data"]["resolution"])
+    _check_and_note(model, ds, 1, device, record, "predict.pt", f"{spec.label} NIHSS-predictor code")
+    Z = encode_dataset(lambda items: model.encode_z(items[0]), ds, cfg["train"]["batch_size"], device)
+    _release(model)
+    return {"disconnectome": align_to_canonical(Z, names, canonical)}
+
+
+def _yaware(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, overrides, device,
+            options=None, record=None):
+    """V7 (and V8 with ``rebuild``): y-aware contrastive on NIHSS and age."""
+    from neurocausalpfn.phase1b.train_yaware import full_config, run_yaware
+
+    options = options or {}
+    cfg = full_config()
+    cfg["seed"], cfg["out_dir"], cfg["device"] = seed, out_dir, device
+    cfg["label_csv"] = options.get("label_csv")            # required: no random label
+    cfg["label_columns"] = list(spec.meta.get("label_columns", ["nihss", "age"]))
+    cfg["model"]["zdim"] = int(spec.meta.get("zdim", 50))
+    cfg["model"]["rebuild"] = bool(spec.meta.get("rebuild", False))
+    cfg["loss"]["tau"] = float(spec.meta.get("tau", 0.1))
+    cfg["loss"]["sigma"] = float(spec.meta.get("sigma", 1.0))
+    if "rebuild_weight" in options:
+        if not cfg["model"]["rebuild"]:
+            raise ValueError(f"{spec.label} has no rebuild term; --rebuild-weight applies to V8 only")
+        rw = options["rebuild_weight"]
+        cfg["loss"]["rebuild_weight"] = rw if rw == "init" else float(rw)
+    cfg["data"]["lesion_root"] = fold_dirs["lesions"]
+    cfg["data"]["disconnectome_root"] = fold_dirs["disconnectomes"]
+    cfg["runner"] = runner_provenance()
+    cfg = apply_overrides(cfg, overrides)
+    _phase1b_epochs(cfg, spec.meta, overrides)
+    model, _ = run_yaware(cfg)
+    model = model.to(device).eval()
+    ds, names = _disco_dataset(full_dirs, cfg["data"]["resolution"])
+    ckpt = "yaware_rebuild.pt" if cfg["model"]["rebuild"] else "yaware.pt"
+    _check_and_note(model, ds, 1, device, record, ckpt, f"{spec.label} disconnectome code")
+    if record is not None and cfg["model"]["rebuild"]:
+        record["term_weights"] = dict((model.checkpoint_provenance or {}).get("term_weights", {}))
+    Z = encode_dataset(lambda items: model.encode_z(items[0]), ds, cfg["train"]["batch_size"], device)
+    _release(model)
+    return {"disconnectome": align_to_canonical(Z, names, canonical)}
+
+
+def _mae_pca(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, overrides, device,
+             options=None, record=None):
+    """V9: the masked autoencoder on the disconnectome (random masking, squared
+    error on hidden patches, best epoch), read out by principal components of
+    its patch codes fitted on this fold's training side only."""
+    from neurocausalpfn.phase1b.readout import PatchPCA
+    from neurocausalpfn.train.train_mae import full_config, run_mae
+
+    m = spec.meta
+    cfg = full_config()
+    cfg["seed"], cfg["out_dir"], cfg["export"], cfg["device"] = seed, out_dir, False, device
+    cfg["data"]["input"] = m.get("input", "disconnectome")
+    cfg["model"].update({"mask_ratio": float(m.get("mask_ratio", 0.75)),
+                         "block": [int(b) for b in m.get("block", [1, 1, 1])],
+                         "pooling": m.get("pooling", "flatten"),
+                         "latent_projection": bool(m.get("latent_projection", False))})
+    cfg["train"].update({"loss": m.get("loss", "mse"), "keep": m.get("keep", "best")})
+    cfg["runner"] = runner_provenance()
+    _roots(cfg, fold_dirs, "disconnectomes")
+    cfg = apply_overrides(cfg, overrides)
+    _phase1b_epochs(cfg, m, overrides)
+    model, _ = run_mae(cfg)
+    model = model.to(device).eval()
+    ds, names = _encoding_dataset(full_dirs, cfg["data"]["input"], cfg["data"]["resolution"], seed)
+    _check_and_note(model, ds, 1, device, record, "mae.pt", f"{spec.label} MAE patch codes")
+    Z = align_to_canonical(
+        encode_dataset(lambda items: model.encode_z(items[0]), ds, cfg["train"]["batch_size"], device),
+        names, canonical)
+    _release(model)
+    train_names = set(os.listdir(fold_dirs["disconnectomes"]))
+    tr_rows = [i for i, n in enumerate(canonical) if n in train_names]
+    n_comp = int((overrides or {}).get("pca_components", m.get("pca_components", 50)))   # smoke knob
+    pca = PatchPCA(n_comp, seed=seed).fit(Z[tr_rows])
+    pca.save(os.path.join(out_dir, "pca_readout.npz"),
+             {"n_train": len(tr_rows), "patch_code_dim": Z.shape[1]})
+    if record is not None:
+        record["readout"] = {"kind": "pca", "components": pca.n_components, "fitted_on": len(tr_rows),
+                             "patch_code_dim": int(Z.shape[1]),
+                             "explained_variance": float(pca.explained_variance_ratio_.sum()),
+                             "file": "pca_readout.npz"}
+    return {"disconnectome": pca.transform(Z)}
+
+
 ADAPTERS = {"fusion_vae": _fusion_vae, "vae_single": _vae_single, "dmvae": _dmvae,
-            "contrastive": _contrastive, "mae": _mae, "dscm": _dscm}
+            "contrastive": _contrastive, "mae": _mae, "dscm": _dscm,
+            "predict": _predict, "yaware": _yaware, "mae_pca": _mae_pca}
 
 
 def primary_channel(codes: Dict[str, np.ndarray]) -> str:
