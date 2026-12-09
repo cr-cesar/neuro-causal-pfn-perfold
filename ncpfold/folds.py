@@ -12,6 +12,11 @@ image trains (``-1`` = never tested) unless its group is tested in K. This is
 the only way to get the stored Phase 1 folds on a machine whose files carry
 other names (the KFold above depends on the sorted listing).
 
+``--groups fold_table.csv`` does the same when the table has a ``fold`` column
+(``fixed_folds``, restored from 6bf85f5: what Phase 1 and siena's scorer ran).
+On fold_table.csv both give identical folds, because no group has images on
+both sides; ``--fold-table`` also records the table's md5.
+
 A fold's training directory is a folder of symlinks to the train-side files of
 each modality. Every trainer of the main package takes its data root from its
 config, so pointing that root at the symlink folder restricts training to the
@@ -40,6 +45,57 @@ def basenames(paths: Sequence[str]) -> List[str]:
     return [os.path.basename(p) for p in paths]
 
 
+class GroupTable(dict):
+    """``filename -> (group, rank)``; ``folds`` is ``filename -> fold`` when the
+    CSV also carries a ``fold`` column (a fold table exported with
+    ``ncpfold.export_hashed``: membership is then fixed by name, so a listing
+    under other names, e.g. hashed ones on another machine, keeps the exact
+    folds of the cluster; -1 marks an image that is never tested)."""
+    folds: Optional[Dict[str, int]] = None
+
+
+# GroupTable and fixed_folds are restored unchanged from 6bf85f5 (21 Oct,
+# "Hashed cohort export with pinned folds"): the code Phase 1 and siena's
+# scorer ran (siena 8c2203a). They never reached main, so on main
+# ``--groups fold_table.csv`` silently recomputed the folds (9 Dec check).
+def fixed_folds(names: Sequence[str], groups: GroupTable, n_folds: int = N_FOLDS,
+                mode: str = "giles") -> List[Tuple[np.ndarray, np.ndarray]]:
+    """Folds read from the table's ``fold`` column (test side = the images of
+    fold k); the training side follows ``mode`` exactly as ``group_folds``:
+    'giles' trains every other image, 'strict' keeps a later acquisition out
+    of the fold that tests its group's earliest image."""
+    if mode not in ("giles", "strict"):
+        raise ValueError("mode must be 'giles' or 'strict'")
+    fold_of = groups.folds or {}
+    missing = [nm for nm in names if nm not in fold_of]
+    if missing:
+        raise KeyError(f"{len(missing)} files missing from the fold table")
+    primary_fold, extras = {}, {}
+    for i, nm in enumerate(names):
+        g, rank = groups[nm]
+        k = fold_of[nm]
+        if (rank == 0) != (k >= 0):
+            raise ValueError(f"fold table inconsistent at row {i}: rank {rank} with fold {k}")
+        if k >= n_folds:
+            raise ValueError(f"fold table has fold {k} but {n_folds} folds were requested")
+        if k >= 0:
+            primary_fold[i] = (g, k)
+        else:
+            extras.setdefault(g, []).append(i)
+    tested_fold = {g: k for g, k in primary_fold.values()}
+    folds = []
+    for k in range(n_folds):
+        te = [i for i, (_, kk) in primary_fold.items() if kk == k]
+        if not te:
+            raise ValueError(f"fold table has no test image for fold {k}")
+        tr = [i for i, (_, kk) in primary_fold.items() if kk != k]
+        for g, lst in extras.items():
+            if mode == "giles" or tested_fold.get(g, -1) != k:
+                tr += lst
+        folds.append((np.array(sorted(tr)), np.array(sorted(te))))
+    return folds
+
+
 def all_folds(n: int, n_folds: int = N_FOLDS, names: Optional[Sequence[str]] = None,
               groups: Optional[Dict[str, Tuple[str, int]]] = None,
               mode: str = "giles",
@@ -62,6 +118,9 @@ def all_folds(n: int, n_folds: int = N_FOLDS, names: Optional[Sequence[str]] = N
         return image_folds(n, n_folds, seed=FOLD_SEED)
     if names is None or len(names) != n:
         raise ValueError("group-aware folds need the file names of the listing")
+    if getattr(groups, "folds", None) is not None:
+        # a group table with a fold column pins the folds by name (6bf85f5)
+        return fixed_folds(list(names), groups, n_folds=n_folds, mode=mode)
     return group_folds(list(names), groups, n_folds=n_folds, seed=FOLD_SEED, mode=mode)
 
 
@@ -73,13 +132,22 @@ def fold_indices(n: int, fold: int, n_folds: int = N_FOLDS, names=None, groups=N
                      fold_table=fold_table)[fold]
 
 
-def load_groups(path: Optional[str]):
-    """``filename -> (group, rank)`` from a filename,group,rank CSV, or None."""
+def load_groups(path: Optional[str]) -> Optional["GroupTable"]:
+    """``filename -> (group, rank)`` from a filename,group,rank CSV, or None.
+    A ``fold`` column, when present, is kept as ``.folds`` (fixed membership;
+    restored from 6bf85f5)."""
     if not path:
         return None
+    import csv
+
     from neurocausalpfn.prior.giles_replica import load_group_table
 
-    return load_group_table(path)
+    table = GroupTable(load_group_table(path))
+    with open(path, newline="") as f:
+        reader = csv.DictReader(f)
+        if reader.fieldnames and "fold" in reader.fieldnames:
+            table.folds = {os.path.basename(r["filename"]): int(r["fold"]) for r in reader}
+    return table
 
 
 def load_fold_table(path: Optional[str]):

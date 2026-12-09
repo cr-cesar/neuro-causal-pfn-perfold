@@ -118,3 +118,33 @@ def test_run_fold_records_the_table(tiny_data, tmp_path):
         run_fold("E1", None, None, seed=0, fold=1, data_dir=tiny_data, out_root=out, n_folds=2,
                  overrides=SMOKE_OVERRIDES, device="cpu", force=True,
                  fold_table_csv=csv_path, groups_csv=csv_path)
+
+
+def test_groups_with_a_fold_column_pin_the_folds_as_phase1(tmp_path):
+    """--groups fold_table.csv (fixed_folds, restored from 6bf85f5, the code
+    Phase 1 and siena's scorer ran) and --fold-table give the same folds on a
+    table where no group straddles the split, whatever the file names."""
+    from ncpfold.folds import GroupTable, fixed_folds, load_groups
+
+    rng = random.Random(3)
+    names = sorted(f"{rng.getrandbits(64):016x}.nii.gz" for _ in range(120))
+    # as in fold_table.csv: never-tested patients carry ranks 1.. only (their
+    # earliest scan is not public), which fixed_folds checks
+    rows = [(n, g, (1 + r) if f == -1 else r, f) for n, g, r, f in _table_rows(names, 10)]
+    path = _write(rows, tmp_path / "fold_table.csv")
+    groups = load_groups(path)
+    assert isinstance(groups, GroupTable) and groups.folds is not None
+    via_groups = all_folds(len(names), 10, names=names, groups=groups, mode="giles")
+    via_table = all_folds(len(names), 10, names=names, fold_table=load_fold_table(path))
+    for (a, b), (c, d) in zip(via_groups, via_table):
+        assert np.array_equal(a, c) and np.array_equal(b, d)
+    for k, (tr, te) in enumerate(via_groups):
+        assert (tr.tolist(), te.tolist()) == _expected(names, rows, k)
+    assert fixed_folds(names, groups, 10, mode="strict")[0][1].tolist() == via_groups[0][1].tolist()
+    # a table without a fold column keeps the recomputed group folds
+    plain = tmp_path / "groups.csv"
+    with open(plain, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["filename", "group", "rank"])
+        w.writerows(r[:3] for r in rows)
+    assert load_groups(str(plain)).folds is None
