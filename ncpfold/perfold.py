@@ -43,11 +43,16 @@ def run_fold(eid: str, run, label, seed: int, fold: int, data_dir: str, out_root
              overrides=None, device: str = "auto", force: bool = False,
              groups_csv: Optional[str] = None, group_mode: str = "giles",
              options: Optional[dict] = None, fold_table_csv: Optional[str] = None,
-             hold_out_validation: Optional[bool] = None) -> str:
+             hold_out_validation: Optional[bool] = None,
+             validation_table_csv: Optional[str] = None) -> str:
     """``hold_out_validation`` (amendment A5): keep validation pseudo-fold K
     out of fold K's encoder training set. None (the default) applies it to
     every Phase 1b run (catalogue.PHASE1B_EIDS) and not to the Phase 1 study,
-    whose folds stay as they ran."""
+    whose folds stay as they ran. The validation images are the ones the
+    validation scorer scores: the fold -1 rows of ``validation_table_csv``
+    (the scorer's fold table) when given, else the fold -1, rank > 0 rows of
+    the fold table (never the rank-0 maps added at fold -1 to train in every
+    fold)."""
     spec = find_run(eid, run=run, label=label)
     if hold_out_validation is None:
         hold_out_validation = eid in PHASE1B_EIDS
@@ -56,6 +61,8 @@ def run_fold(eid: str, run, label, seed: int, fold: int, data_dir: str, out_root
     groups = load_groups(groups_csv)
     fold_table = load_fold_table(fold_table_csv)
     table_md5 = file_md5(fold_table_csv) if fold_table_csv else None
+    validation_table = load_fold_table(validation_table_csv)
+    validation_md5 = file_md5(validation_table_csv) if validation_table_csv else None
     if hold_out_validation and groups is None and fold_table is None:
         sys.exit(f"{eid}: amendment A5 holds out the validation pseudo-folds, which needs "
                  "--fold-table (or --groups with the fold table); pass one, or "
@@ -79,7 +86,9 @@ def run_fold(eid: str, run, label, seed: int, fold: int, data_dir: str, out_root
                              + ("_a5" if hold_out_validation else ""))
     fold_info = make_fold_dirs(fold_root, dirs, canonical_paths, fold, n_folds,
                                groups=groups, mode=group_mode, fold_table=fold_table,
-                               fold_table_md5=table_md5, hold_out_validation=hold_out_validation)
+                               fold_table_md5=table_md5, hold_out_validation=hold_out_validation,
+                               validation_table=validation_table if hold_out_validation else None,
+                               validation_table_md5=validation_md5)
     held_out = fold_info["held_out"]
     tr_idx, te_idx, names = fold_info["tr_idx"], fold_info["te_idx"], fold_info["files"]
     source = fold_source(groups, fold_table)
@@ -170,6 +179,10 @@ def main(argv=None):
                     help="amendment A5: keep validation pseudo-fold K out of fold K's encoder "
                          "training set; auto = on for the Phase 1b runs (E13a, V6-V9), off for "
                          "the Phase 1 study")
+    ap.add_argument("--validation-table", default=None,
+                    help="A5: the fold table the validation scorer reads (filename,group,rank,fold); "
+                         "its fold -1 rows are the validation images held out. Default: the fold -1, "
+                         "rank > 0 rows of --fold-table")
     ap.add_argument("--outcome-csv", default=None,
                     help="id,outcome CSV: the label of E5b (PNS) and E9a/E9b (SupCon); required by them")
     ap.add_argument("--env-csv", default=None,
@@ -197,7 +210,8 @@ def main(argv=None):
              groups_csv=args.groups, group_mode=args.group_mode,
              options={k: v for k, v in options.items() if v is not None},
              fold_table_csv=args.fold_table,
-             hold_out_validation={"auto": None, "on": True, "off": False}[args.hold_out_validation])
+             hold_out_validation={"auto": None, "on": True, "off": False}[args.hold_out_validation],
+             validation_table_csv=args.validation_table)
 
 
 if __name__ == "__main__":
