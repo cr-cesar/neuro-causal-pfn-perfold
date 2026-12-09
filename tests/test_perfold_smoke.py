@@ -9,7 +9,14 @@ import numpy as np
 import pytest
 
 from ncpfold.folds import fold_indices, list_images, modality_dirs
-from ncpfold.perfold import run_fold
+import functools
+
+from ncpfold.perfold import run_fold as _run_fold
+
+# These smokes test the trainers on image-level folds, which have no
+# validation pseudo-folds; amendment A5 (on by default for the Phase 1b runs,
+# and refused without a fold table) is tested in test_a5_holdout.py.
+run_fold = functools.partial(_run_fold, hold_out_validation=False)
 from tests.conftest import N_IMAGES, SMOKE_OVERRIDES
 
 pytest.importorskip("torch")
