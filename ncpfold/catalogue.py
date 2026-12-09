@@ -43,6 +43,10 @@ STUDY_EIDS: List[str] = [
     "E1", "E2", "E3", "E4", "E5", "E5b", "E6", "E7a", "E7b",
     "E9a", "E9b", "E9c", "E10a", "E10b", "E10c", "E11a", "E11b",
 ]
+# Phase 1b runs, kept apart from the Phase 1 study so its plan and leaderboard
+# do not change. Each id is a registry experiment that find_run/run_fold accept.
+#   V1 = E13a (E1-bin), run with the 32-epoch ``published`` budget.
+PHASE1B_EIDS: List[str] = ["E13a"]
 EXCLUDED_EIDS = {"E0": "replica builtins", "E8": "needs clinical CSV",
                  "E5c": "needs clinical CSV", "E12": "Phase 2 (not an encoder)"}
 
