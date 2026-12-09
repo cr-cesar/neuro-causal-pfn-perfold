@@ -42,7 +42,8 @@ import numpy as np
 
 from neurocausalpfn.prior import giles_replica as gr
 
-from .folds import all_folds, list_images, load_groups, modality_dirs, task_dir
+from .folds import (all_folds, file_md5, list_images, load_fold_table, load_groups,
+                    modality_dirs, task_dir)
 
 
 def fold_lookup(rep_dir: str, n: int):
@@ -169,7 +170,8 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
                deficits=None, with_volume: bool = False, with_nmf: bool = False,
                groups_csv: Optional[str] = None, test_singles: bool = False,
                estimators: Sequence[str] = (), only_estimators: bool = False,
-               ensemble: bool = False, ensemble_only: bool = False) -> List[Dict]:
+               ensemble: bool = False, ensemble_only: bool = False,
+               fold_table_csv: Optional[str] = None) -> List[Dict]:
     """``estimators``: extra in-context estimators registered in the main
     package's replica (``causalpfn`` = the off-the-shelf CausalPFN with fixed
     weights, the design's Tier-4 evaluator); they are scored next to the
@@ -190,7 +192,13 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
     if only_estimators and estimators:
         classifiers = classifiers[2:]        # the design's Tier 4: the fixed estimator alone
 
+    if groups_csv and fold_table_csv:
+        sys.exit("--groups and --fold-table are exclusive: the table already fixes the folds")
     groups = load_groups(groups_csv)
+    fold_table = load_fold_table(fold_table_csv)
+    table_md5 = file_md5(fold_table_csv) if fold_table_csv else None
+    # patient groups for --test-singles come from the fold table when one is given
+    group_of = groups if fold_table is None else {k: (g, r) for k, (g, r, _f) in fold_table.items()}
     dirs = modality_dirs(data_dir)
     pairs = gr.load_atlas_pairs(atlas_dir, modality)
     scenario = dict(gr.HEADLINE_SCENARIOS[scenario_name])
@@ -215,19 +223,28 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
         if lookup.n_folds != n_folds:
             sys.exit(f"{rep_dir}: {lookup.n_folds} folds stored, meta says {n_folds}")
         gmode = meta.get("group_mode") or None
-        if gmode and groups is None:
+        if meta.get("fold_source") == "table":
+            if fold_table is None:
+                sys.exit(f"{rep_dir} was trained on folds read from a fold table; pass --fold-table")
+            if meta.get("fold_table_md5") != table_md5:
+                sys.exit(f"{rep_dir}: trained with fold table md5 {meta.get('fold_table_md5')}, "
+                         f"--fold-table has md5 {table_md5}")
+        elif fold_table is not None:
+            sys.exit(f"{rep_dir} was not trained on the fold table's folds; drop --fold-table")
+        elif gmode and groups is None:
             sys.exit(f"{rep_dir} was trained on group-aware folds ({gmode}); pass --groups")
         if not gmode and groups is not None:
             sys.exit(f"{rep_dir} was trained on image-level folds; drop --groups")
         names = [os.path.basename(f) for f in files]
-        folds = all_folds(len(files), n_folds, names=names, groups=groups, mode=gmode or "giles")
+        folds = all_folds(len(files), n_folds, names=names, groups=groups, mode=gmode or "giles",
+                          fold_table=fold_table)
         if test_singles:
             # evaluate only single-acquisition patients: none of them was in the
             # training side of its fold's encoder, whatever the group mode
-            folds = restrict_test(folds, singles_mask(names, groups))
+            folds = restrict_test(folds, singles_mask(names, group_of))
 
         channel = meta.get("channel", "primary")
-        protocol = (f"grp-{gmode}" if gmode else "img") + ("-singles" if test_singles else "")
+        protocol = ("table" if fold_table is not None else f"grp-{gmode}" if gmode else "img")             + ("-singles" if test_singles else "")
         name = f"{meta['eid']}|{meta['label']}|seed{meta['seed']}|{meta.get('budget', 'chain')}|{channel}|{protocol}"
         print(f"scoring {name} ({task} task, {modality}, {scenario_name}) ...", flush=True)
         res = gr.evaluate_representation(lookup, labels, pairs, scenario,
@@ -256,12 +273,16 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
         task = next(iter(files_by_task))
         files, labels = files_by_task[task], labels_by_task[task]
         ref_names = [os.path.basename(f) for f in files]
-        ref_folds = all_folds(len(files), 10, names=ref_names,
-                              groups=groups, mode="giles") if groups is not None else None
-        ref_protocol = "grp-giles" if groups is not None else "img"
+        if fold_table is not None:
+            ref_folds = all_folds(len(files), 10, names=ref_names, fold_table=fold_table)
+            ref_protocol = "table"
+        else:
+            ref_folds = all_folds(len(files), 10, names=ref_names,
+                                  groups=groups, mode="giles") if groups is not None else None
+            ref_protocol = "grp-giles" if groups is not None else "img"
         if test_singles:
             ref_folds = restrict_test(ref_folds if ref_folds is not None
-                                      else all_folds(len(files), 10), singles_mask(ref_names, groups))
+                                      else all_folds(len(files), 10), singles_mask(ref_names, group_of))
             ref_protocol += "-singles"
         reps: Dict = {}
         if with_volume:
@@ -326,6 +347,9 @@ def main(argv=None):
     ap.add_argument("--with-nmf", action="store_true", help="also score per-fold NMF-50 (slow)")
     ap.add_argument("--groups", default=None,
                     help="the same filename,group,rank CSV the folds were trained with")
+    ap.add_argument("--fold-table", default=None,
+                    help="the same filename,group,rank,fold CSV the folds were trained with "
+                         "(its md5 must equal the one stored in meta.json)")
     ap.add_argument("--estimators", nargs="*", default=[],
                     help="extra in-context estimators: 'causalpfn' (off-the-shelf, fixed weights) "
                          "or a path to a trained Neuro-Causal-PFN checkpoint (pfn.pt)")
@@ -346,7 +370,7 @@ def main(argv=None):
                with_volume=args.with_volume, with_nmf=args.with_nmf, groups_csv=args.groups,
                test_singles=args.test_singles, estimators=args.estimators,
                only_estimators=args.only_estimators, ensemble=args.ensemble,
-               ensemble_only=args.ensemble_only)
+               ensemble_only=args.ensemble_only, fold_table_csv=args.fold_table)
 
 
 if __name__ == "__main__":
