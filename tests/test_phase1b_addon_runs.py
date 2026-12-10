@@ -1,0 +1,145 @@
+"""Per-fold smokes of the Phase 1b add-on runs (V2, V3, V3b, V4, V5, V5s3,
+V10, V11a, V11b) on the tiny synthetic cohort (CPU), with amendment A5 on
+(the default for every Phase 1b run): each run trains on its fold's
+training side less exactly the validation scorer's pseudo-fold k, records
+those images in its checkpoint, and encodes every image.
+
+The registry leaves open the settings César has not decided (None); the
+smokes fill them with test values through ``find_run``."""
+import copy
+import csv
+import json
+import os
+
+import numpy as np
+import pytest
+
+pytest.importorskip("torch")
+nib = pytest.importorskip("nibabel")
+
+import ncpfold.perfold as perfold
+from ncpfold.catalogue import PHASE1B_EIDS, STUDY_EIDS, find_run
+from ncpfold.folds import all_folds, load_fold_table
+from tests.conftest import N_IMAGES, SHAPE, SMOKE_OVERRIDES
+from tests.test_a5_holdout import _rows, _write
+from tests.test_a5_scored_set import _allsite, _scored
+
+NEW = ["V2", "V3", "V3b", "V4", "V5", "V5s3", "V10", "V11a", "V11b"]
+CASN = {"surrogate": "probability", "xi_network": "head_on_features", "constraint_form": "hinge",
+        "xi_steps_per_step": 1}
+TEST_SETTINGS = {
+    "V3": {"head_input": "mu", "head_noise": "fixed"},
+    "V3b": {"head_input": "mu"},
+    "V4": {"label_dropout": 0.5, "hidden_label_input": "zero_and_flag", "latent_split": "none",
+           "label_likelihood": "gaussian_exp_scale", "validation_label": "hidden"},
+    "V5": CASN, "V5s3": CASN,
+    "V10": {"prior_hidden": [8], "encoder_reads_u": "features"},
+    "V11a": {"train_networks": {"receptor": [1, 2], "genetics": [3]}},
+    "V11b": {"train_networks": {"receptor": [3, 4], "genetics": [1]}},
+}
+
+
+@pytest.fixture
+def filled(monkeypatch):
+    """find_run with the open settings filled by test values."""
+    def _find(eid, run=None, label=None):
+        spec = find_run(eid, run=run, label=label)
+        spec = copy.deepcopy(spec)
+        spec.meta["settings"] = dict(spec.meta.get("settings", {}), **TEST_SETTINGS.get(eid, {}))
+        return spec
+    monkeypatch.setattr(perfold, "find_run", _find)
+
+
+def _labels(path):
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["id", "nihss", "age", "site"])
+        for i in range(N_IMAGES):
+            w.writerow([f"{i:04d}", "" if i == 3 else [1, 3, 4, 6, 8, 12][i % 6], 50 + i, i % 2])
+    return str(path)
+
+
+def _atlas(root):
+    rng = np.random.default_rng(1)
+    for split in ("receptor", "genetics"):
+        d = os.path.join(root, "2mm_parcellations", split)
+        os.makedirs(d)
+        for k in range(1, 17):
+            a = np.zeros(SHAPE, dtype=np.int16)
+            c = [int(rng.integers(4, s - 8)) for s in SHAPE]
+            a[c[0]:c[0] + 4, c[1]:c[1] + 6, c[2]:c[2] + 5] = 1
+            a[c[0] + 4:c[0] + 7, c[1]:c[1] + 6, c[2]:c[2] + 5] = 2
+            nib.save(nib.Nifti1Image(a, np.eye(4)), os.path.join(d, f"{k}_net{k}.nii.gz"))
+    return root
+
+
+def _setup(tiny_data, tmp_path):
+    names = sorted(os.listdir(os.path.join(tiny_data, "disconnectomes")))
+    p1 = _rows(names[:8], 3)
+    table_csv = _write(_allsite(p1, names[8:]), tmp_path / "fold_table_allsite.csv")
+    scored = _scored(p1, 3)
+    table = load_fold_table(table_csv)
+    folds = all_folds(len(names), 3, names=names, fold_table=table)
+    fold = None
+    for k, (tr, _) in enumerate(folds):          # a fold with no training batch of one (batch norm)
+        n = len(tr) - len(scored[k])
+        if scored[k] and (n - int(0.1 * n)) % 4 != 1:
+            fold = k
+            break
+    if fold is None:
+        pytest.skip("no fold with a usable batch layout in this synthetic table")
+    return names, table_csv, scored, fold
+
+
+def test_new_runs_are_phase1b_runs():
+    assert set(NEW) <= set(PHASE1B_EIDS) and not set(NEW) & set(STUDY_EIDS)
+    assert {find_run(e).kind for e in NEW} == {"addon"}
+
+
+@pytest.mark.parametrize("eid", NEW)
+def test_addon_run_holds_out_exactly_the_scored_set(eid, filled, tiny_data, tmp_path):
+    names, table_csv, scored, k = _setup(tiny_data, tmp_path)
+    options = {}
+    if eid not in ("V2", "V11a", "V11b"):
+        options["label_csv"] = _labels(tmp_path / "labels.csv")
+    if eid.startswith("V11"):
+        options["atlas_dir"] = _atlas(str(tmp_path / "atlas"))
+    out = str(tmp_path / "out")
+    npz = perfold.run_fold(eid, None, None, seed=0, fold=k, data_dir=tiny_data, out_root=out,
+                           n_folds=3, overrides=dict(SMOKE_OVERRIDES, epochs=2), device="cpu",
+                           fold_table_csv=table_csv, options=options)
+    # amendment A5: the encoder's training folder lacks exactly pseudo-fold k ...
+    linked = set(os.listdir(os.path.join(out, "folds_table_a5", f"fold{k}", "disconnectomes")))
+    tr = all_folds(len(names), 3, names=names, fold_table=load_fold_table(table_csv))[k][0]
+    assert linked == {names[i] for i in tr} - scored[k]
+    # ... and the checkpoint records them, next to its commit and epochs
+    import torch
+    ck = torch.load(os.path.join(out, eid, eid, "seed0", f"fold{k}", "addon.pt"),
+                    map_location="cpu", weights_only=False)
+    prov = ck["provenance"]
+    assert set(prov["held_out"]["files"]) == scored[k] and prov["held_out"]["n"] == len(scored[k])
+    assert prov["epochs_planned"] == 2 and "git_commit" in prov
+    meta = json.load(open(os.path.join(os.path.dirname(npz), "meta.json")))
+    enc = meta["training"]["encoders"][0]
+    assert enc["held_out_in_checkpoint"] == len(scored[k]) and enc["export_path_trained"]
+    z = np.load(npz)
+    assert z["Ztr"].shape[1] == 50 and np.isfinite(z["Ztr"]).all() and np.isfinite(z["Zte"]).all()
+    if eid == "V4":                                  # the overlap, beside the latents
+        ov = np.load(os.path.join(out, eid, eid, "seed0", "folds_overlap", f"fold{k}.npz"))
+        assert ov["Ztr"].shape[1] == 1
+    if eid in ("V3", "V3b", "V4", "V5", "V5s3", "V11a", "V11b"):
+        tw = meta["training"]["term_weights"]
+        assert tw["term_weight"] * tw["term_init"] == pytest.approx(tw["rec_init"], rel=1e-6)
+
+
+def test_open_settings_stop_the_run(tiny_data, tmp_path):
+    """Without César's answers (the registry as merged), a run with open
+    settings refuses to start."""
+    from neurocausalpfn.phase1b.addons import OpenChoiceError
+
+    _, table_csv, _, k = _setup(tiny_data, tmp_path)
+    with pytest.raises(OpenChoiceError):
+        perfold.run_fold("V3", None, None, seed=0, fold=k, data_dir=tiny_data,
+                         out_root=str(tmp_path / "o"), n_folds=3, overrides=SMOKE_OVERRIDES,
+                         device="cpu", fold_table_csv=table_csv,
+                         options={"label_csv": _labels(tmp_path / "labels.csv")})

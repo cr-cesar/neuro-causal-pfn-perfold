@@ -127,7 +127,8 @@ def run_fold(eid: str, run, label, seed: int, fold: int, data_dir: str, out_root
     return npz_path
 
 
-CHANNEL_DIRS = {"disconnectome": "folds_disco", "lesion": "folds_lesion", "both": "folds_both"}
+CHANNEL_DIRS = {"disconnectome": "folds_disco", "lesion": "folds_lesion", "both": "folds_both",
+                "overlap": "folds_overlap"}       # V4's learned overlap, beside its latents
 
 
 def _write_fold(folder, Z, tr_idx, te_idx, names, fold, n_folds, eid, spec, seed,
@@ -188,7 +189,13 @@ def main(argv=None):
     ap.add_argument("--env-csv", default=None,
                     help="id,env CSV: the environment of E10b; required by it")
     ap.add_argument("--label-csv", default=None,
-                    help="id,nihss[,age] CSV: the labels of the Phase 1b runs V6, V7, V8; required by them")
+                    help="id,nihss[,age][,site] CSV: the labels of the Phase 1b runs V3, V3b, V4, V5, V5s3, "
+                         "V6, V7, V8, V10; required by them")
+    ap.add_argument("--term-weight", default=None,
+                    help="add-on runs (V3, V3b, V4, V5, V5s3, V11a, V11b): the 1:1 weight of the "
+                         "added term frozen from the pilot, or 'init' (default) to compute it in this fold")
+    ap.add_argument("--atlas-dir", default=None,
+                    help="V11a/V11b: the trial atlas folder (2mm_parcellations/<split>/), their targets")
     ap.add_argument("--rebuild-weight", default=None,
                     help="V8 only: the 1:1 weight frozen from the pilot, or 'init' (default) "
                          "to compute it at initialisation in this fold")
@@ -203,6 +210,7 @@ def main(argv=None):
     overrides = json.loads(args.overrides) if args.overrides else None
     options = {"outcome_csv": args.outcome_csv, "env_csv": args.env_csv, "input": args.input,
                "label_csv": args.label_csv, "rebuild_weight": args.rebuild_weight,
+               "term_weight": args.term_weight, "atlas_dir": args.atlas_dir,
                "pooling": args.pooling, "latent_projection": args.latent_projection}
     run_fold(args.eid, args.run, args.label, args.seed, args.fold, args.data_dir,
              args.out_root, task=args.task, budget=args.budget, n_folds=args.n_folds,
