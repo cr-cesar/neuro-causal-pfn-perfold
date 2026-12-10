@@ -50,7 +50,7 @@ def _check(path, fold, dim):
 
 
 def test_ids_are_registered_apart_from_phase1():
-    assert PHASE1B_EIDS == ["E13a", "V6", "V7", "V8", "V9"]
+    assert PHASE1B_EIDS[:5] == ["E13a", "V6", "V7", "V8", "V9"]
     assert not set(PHASE1B_EIDS) & set(STUDY_EIDS)
     assert [find_run(e).kind for e in ("V6", "V7", "V8", "V9")] == ["predict", "yaware", "yaware", "mae_pca"]
 

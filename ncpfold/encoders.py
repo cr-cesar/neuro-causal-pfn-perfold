@@ -28,8 +28,13 @@ Phase 1b (F6), ``options`` of ``train_and_encode``:
   training (and still encoded).
 - ``rebuild_weight``: V8's frozen 1 : 1 weight from the pilot, or "init" (the
   default) to compute it at initialisation in this fold.
-Phase 1b runs (kinds ``predict``, ``yaware``, ``mae_pca``) take their epochs
-from the registry (32), whatever the budget.
+- ``term_weight``: the same for the added term of the add-on runs (V3, V3b,
+  V4, V5, V5s3, V11a, V11b); ``atlas_dir``: the trial atlas folder V11 reads
+  its targets from.
+Phase 1b runs (kinds ``predict``, ``yaware``, ``mae_pca``, ``addon``) take
+their epochs from the registry (32), whatever the budget. The add-on runs
+(V2, V3, V3b, V4, V5, V5s3, V10, V11a, V11b) are E1-bin plus one element,
+trained by ``phase1b.train_addon`` on V1's own code path.
 Before any latent is written, ``trained_check.assert_export_trained`` confirms
 that every parameter the exported latent depends on was updated by training.
 """
@@ -59,8 +64,9 @@ CHAIN_VAE_EPOCHS = 200
 # Phase 1b (F6) options and the run kinds that use them
 OPTION_KINDS = {"input": ("mae", "dscm", "contrastive"),
                 "pooling": ("mae",), "latent_projection": ("mae",),
-                "label_csv": ("predict", "yaware"), "rebuild_weight": ("yaware",)}
-PHASE1B_KINDS = ("predict", "yaware", "mae_pca")
+                "label_csv": ("predict", "yaware", "addon"), "rebuild_weight": ("yaware",),
+                "term_weight": ("addon",), "atlas_dir": ("addon",)}
+PHASE1B_KINDS = ("predict", "yaware", "mae_pca", "addon")
 INPUTS = ("lesion", "disconnectome", "both")
 INPUT_CHANNEL = {"lesion": "lesion", "disconnectome": "disconnectome", "both": "both"}
 
@@ -542,9 +548,62 @@ def _mae_pca(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, overr
     return {"disconnectome": pca.transform(Z)}
 
 
+# --------------------------------------------------------------------------- #
+# Phase 1b add-on runs: E1-bin plus one element (V2, V3, V3b, V4, V5, V5s3,
+# V10, V11a, V11b)
+# --------------------------------------------------------------------------- #
+def _addon(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, overrides, device,
+           options=None, record=None):
+    """E1-bin (V1's code path) plus the run's element; the code exported is
+    the posterior mean (for V4, through the label-free path, amendment A6;
+    for V10, with each image's site and age); V4 also writes its overlap."""
+    from neurocausalpfn.phase1b.labels import image_id, load_label_table
+    from neurocausalpfn.phase1b.train_addon import ExtrasView, full_config, run_addon
+
+    m, options = spec.meta, dict(options or {})
+    cfg = full_config()
+    cfg["seed"], cfg["out_dir"], cfg["device"], cfg["run"] = seed, out_dir, device, spec.label
+    cfg["label_csv"] = options.get("label_csv")             # required by the label runs
+    settings = copy.deepcopy(m.get("settings", {}))
+    if m["element"] == "coverage":
+        settings["atlas_dir"] = options.get("atlas_dir")
+    elif "atlas_dir" in options:
+        raise ValueError(f"{spec.label}: --atlas-dir applies to V11a/V11b only")
+    cfg["element"] = {"kind": m["element"], "settings": settings}
+    if "term_weight" in options:
+        tw = options["term_weight"]
+        cfg["term_weight"] = tw if tw == "init" else float(tw)
+    cfg["data"]["disconnectome_root"] = fold_dirs["disconnectomes"]
+    _stamp(cfg)
+    cfg = apply_overrides(cfg, overrides)
+    cfg["vae"]["epochs"] = int((overrides or {}).get("epochs", m.get("epochs", 32)))
+    model, _ = run_addon(cfg)
+    model = model.to(device).eval()
+    el = model.element
+    ds, names = _lesion_dataset(full_dirs, "disconnectomes", cfg["data"]["resolution"], seed,
+                                binarize=False)
+    if el.encode_keys:
+        table = load_label_table(cfg["label_csv"], list(el.label_columns))
+        ds = ExtrasView(ds, el.encoding_extras([image_id(p) for p in ds.paths], table), el.encode_keys)
+    n_in = 1 + len(el.encode_keys)
+    _check_and_note(model, ds, n_in, device, record, "addon.pt", f"{spec.label} latent")
+    if record is not None:
+        prov = model.checkpoint_provenance or {}
+        record["term_weights"] = dict(prov.get("term_weights", {}))
+        record["element"] = dict(prov.get("element", {}))
+    bs = cfg["vae"]["batch_size"]
+    Z = encode_dataset(lambda items: model.encode_z(items[0], *items[1:]), ds, bs, device)
+    out = {"disconnectome": align_to_canonical(Z, names, canonical)}
+    if m["element"] == "dlm":
+        ov = encode_dataset(lambda items: el.export_overlap(model.vae, items[0])[:, None], ds, bs, device)
+        out["overlap"] = align_to_canonical(ov, names, canonical)
+    _release(model)
+    return out
+
+
 ADAPTERS = {"fusion_vae": _fusion_vae, "vae_single": _vae_single, "dmvae": _dmvae,
             "contrastive": _contrastive, "mae": _mae, "dscm": _dscm,
-            "predict": _predict, "yaware": _yaware, "mae_pca": _mae_pca}
+            "predict": _predict, "yaware": _yaware, "mae_pca": _mae_pca, "addon": _addon}
 
 
 def primary_channel(codes: Dict[str, np.ndarray]) -> str:
