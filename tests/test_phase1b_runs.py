@@ -63,6 +63,15 @@ def test_v6_needs_its_label_file(tiny_data, tmp_path):
                  n_folds=3, overrides=SMOKE_OVERRIDES, device="cpu")
 
 
+def _check_rule(enc, epochs):
+    """The Phase 1b checkpoint rule's record in meta.json."""
+    rule = enc["checkpoint_rule"]
+    assert len(rule["inner_losses"]) == epochs
+    assert rule["best_epoch"] == int(np.argmin(rule["inner_losses"])) + 1
+    split = rule["inner_split"]
+    assert split["n_inner"] >= 1 and split["n_train"] + split["n_inner"] == split["n_maps"]
+
+
 def test_v6_fold(tiny_data, tmp_path):
     out = str(tmp_path / "out")
     path = run_fold("V6", None, None, seed=0, fold=1, data_dir=tiny_data, out_root=out, n_folds=3,
@@ -72,6 +81,7 @@ def test_v6_fold(tiny_data, tmp_path):
     enc = _meta(path)["training"]["encoders"][0]
     assert enc["checkpoint"] == "predict.pt" and enc["export_path_trained"]
     assert enc["epochs_planned"] == 2 and enc["label_files"]["outcome_csv"]["md5"]
+    _check_rule(enc, 2)
 
 
 def test_v6_epochs_come_from_the_registry_not_the_budget(tmp_path):
@@ -94,6 +104,7 @@ def test_v7_and_v8_folds(tiny_data, tmp_path):
         _check(path, 2, 50)
         meta = _meta(path)
         assert meta["training"]["encoders"][0]["export_path_trained"]
+        _check_rule(meta["training"]["encoders"][0], 2)
         if eid == "V8":
             tw = meta["training"]["term_weights"]
             assert abs(tw["rebuild_weight"] * tw["rebuild_init"] - tw["yaware_init"]) < 1e-6 * tw["yaware_init"]
@@ -115,6 +126,7 @@ def test_v9_fold_pca_on_the_training_side(tiny_data, tmp_path):
                     overrides=dict(MAE_SMOKE, epochs=2), device="cpu")
     _check(path, 0, 3)
     meta = _meta(path)
+    _check_rule(meta["training"]["encoders"][0], 2)
     ro = meta["training"]["readout"]
     tr, _ = fold_indices(N_IMAGES, 0, 3)
     assert ro["kind"] == "pca" and ro["fitted_on"] == len(tr) and ro["components"] == 3

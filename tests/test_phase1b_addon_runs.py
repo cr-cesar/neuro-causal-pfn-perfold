@@ -122,6 +122,14 @@ def test_addon_run_holds_out_exactly_the_scored_set(eid, filled, tiny_data, tmp_
     meta = json.load(open(os.path.join(os.path.dirname(npz), "meta.json")))
     enc = meta["training"]["encoders"][0]
     assert enc["held_out_in_checkpoint"] == len(scored[k]) and enc["export_path_trained"]
+    # the checkpoint rule (11 Dec 2026): a 10 % inner split of exactly the
+    # encoder's training folder, the held-out list checked, the lowest inner loss kept
+    rule = enc["checkpoint_rule"]
+    split = rule["inner_split"]
+    assert split["held_out_checked"] is True and split["seed"] == 0
+    assert split["n_train"] + split["n_inner"] == len(linked) and split["n_inner"] >= 1
+    assert len(rule["inner_losses"]) == 2
+    assert rule["best_epoch"] == int(np.argmin(rule["inner_losses"])) + 1 == ck["epoch"] + 1
     z = np.load(npz)
     assert z["Ztr"].shape[1] == 50 and np.isfinite(z["Ztr"]).all() and np.isfinite(z["Zte"]).all()
     if eid == "V4":                                  # the overlap, beside the latents

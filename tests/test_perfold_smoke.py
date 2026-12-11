@@ -76,7 +76,7 @@ def test_e7b_dmvae_fold(tiny_data, tmp_path):
 
 def test_e13a_e1bin_fold_v1(tiny_data, tmp_path):
     """V1 (E13a, E1-bin): disconnectome channel only, the contour term and the
-    post-warm-up checkpoint rule reach the trainer; E1's config is unchanged."""
+    Phase 1b checkpoint rule reach the trainer; E1's config is unchanged."""
     from ncpfold.catalogue import PHASE1B_EIDS, STUDY_EIDS, find_run
     from ncpfold.encoders import _vae_cfg
 
@@ -86,9 +86,12 @@ def test_e13a_e1bin_fold_v1(tiny_data, tmp_path):
                    "published", None, "cpu")
     assert cfg["vae"]["disco_contour"] == 1.0 and cfg["vae"]["select_after_warmup"] is True
     assert cfg["vae"]["epochs"] == 32 and cfg["vae"]["beta_max"] == 1.0
+    assert cfg["checkpoint_rule"] == "inner_split"           # the Phase 1b rule (11 Dec 2026)
     e1 = _vae_cfg(find_run("E1").meta, "disconnectome", 50, 0, str(tmp_path / "d"), roots,
                   "published", None, "cpu")["vae"]
     assert "disco_contour" not in e1 and "select_after_warmup" not in e1
+    assert "checkpoint_rule" not in _vae_cfg(find_run("E1").meta, "disconnectome", 50, 0,
+                                             str(tmp_path / "e"), roots, "published", None, "cpu")
     out = str(tmp_path / "out")
     over = dict(SMOKE_OVERRIDES, epochs=2)
     path = run_fold("E13a", None, None, seed=0, fold=0, data_dir=tiny_data, out_root=out,
@@ -100,3 +103,6 @@ def test_e13a_e1bin_fold_v1(tiny_data, tmp_path):
     assert not os.path.exists(os.path.join(fold_dir, "lesion"))              # one channel
     hist = json.load(open(os.path.join(fold_dir, "disco", "history_disconnectome.json")))
     assert all("contour" in h and "contour" in h["val"] for h in hist)
+    rule = m["training"]["encoders"][0]["checkpoint_rule"]         # V1 under the Phase 1b rule
+    assert rule["best_epoch"] == int(np.argmin(rule["inner_losses"])) + 1
+    assert rule["inner_split"]["n_inner"] >= 1
