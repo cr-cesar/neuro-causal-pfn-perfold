@@ -186,7 +186,8 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
 
     ``dr``: also score the secondary DR-learner (``learner = dr``, rows marked
     ``analysis = secondary``) for every panel member with a regressor twin
-    (TabPFN), cross-fitted over ``dr_folds`` folds seeded with ``dr_seed``,
+    (TabPFN: its classifier's probabilities as outcome models, its regressor
+    as final stage), cross-fitted over ``dr_folds`` folds seeded with ``dr_seed``,
     in the same results table and on the same trials as the S-learner. It never
     enters the headline selection. Randomised scenarios only."""
     import pandas as pd
@@ -212,7 +213,7 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
         classifiers = (classifiers if not only_panel else
                        [c for c in classifiers if c not in gr.BUILTIN_CLASSIFIERS]) + list(panel)
     elif dr and not gr.REGRESSORS:
-        sys.exit("--dr needs --panel tabpfn (the DR-learner uses TabPFN's regressor)")
+        sys.exit("--dr needs --panel tabpfn (the DR-learner's final stage uses TabPFN's regressor)")
     learners = ("one", "two") + (("dr",) if dr else ())
 
     if groups_csv and fold_table_csv:
@@ -390,7 +391,8 @@ def main(argv=None):
     ap.add_argument("--only-panel", action="store_true",
                     help="with --panel: drop the logistic regression and extra trees")
     ap.add_argument("--dr", action="store_true",
-                    help="secondary analysis: also score the DR-learner (TabPFN regressors, "
+                    help="secondary analysis: also score the DR-learner (TabPFN classifier "
+                         "probabilities as outcome models, TabPFN regressor as final stage, "
                          "propensity 0.5, cross-fitted); never selected for the headline")
     ap.add_argument("--dr-folds", type=int, default=5, help="cross-fitting folds of the DR-learner")
     ap.add_argument("--dr-seed", type=int, default=0, help="seed of the DR-learner's folds")
