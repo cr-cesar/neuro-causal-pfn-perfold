@@ -52,6 +52,15 @@ if [ -n "${ESTIMATORS:-}" ]; then
     EXTRA+=(--estimators ${ESTIMATORS})
 fi
 if [ -n "${ONLY_ESTIMATORS:-}" ]; then EXTRA+=(--only-estimators); fi
+# PANEL="tabpfn" scores TabPFN as a classifier (one-model = the S-learner of
+# the primary scoring; needs the panel venv, scripts/panel_venv_myriad.sh in the
+# main repo); ONLY_PANEL=1 drops LR / ExtraTrees. DR=1 adds the secondary
+# DR-learner (TabPFN regressors, propensity 0.5, DR_FOLDS cross-fitting folds,
+# default 5, seed DR_SEED, default 0): 2 * DR_FOLDS + 1 extra fits per trial
+# and fold. Randomised scenarios only.
+if [ -n "${PANEL:-}" ]; then EXTRA+=(--panel ${PANEL}); fi
+if [ -n "${ONLY_PANEL:-}" ]; then EXTRA+=(--only-panel); fi
+if [ -n "${DR:-}" ]; then EXTRA+=(--dr --dr-folds "${DR_FOLDS:-5}" --dr-seed "${DR_SEED:-0}"); fi
 # ENSEMBLE=1 also scores the seed ensemble of the folders sharing eid/label/
 # budget/channel (latents concatenated fold by fold, label <label>+x<n>);
 # ENSEMBLE_ONLY=1 skips the single seeds.
