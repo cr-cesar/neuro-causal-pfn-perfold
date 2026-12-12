@@ -196,6 +196,10 @@ def main(argv=None):
                          "added term frozen from the pilot, or 'init' (default) to compute it in this fold")
     ap.add_argument("--atlas-dir", default=None,
                     help="V11a/V11b: the trial atlas folder (2mm_parcellations/<split>/), their targets")
+    ap.add_argument("--v11-groups", default=None,
+                    help="V11a/V11b: the groups file written by the main repo's "
+                         "scripts/phase1b/v11_draw_groups.py (default: the registry's "
+                         "configs/phase1b/v11_groups.json); the run refuses until it exists")
     ap.add_argument("--rebuild-weight", default=None,
                     help="V8 only: the 1:1 weight frozen from the pilot, or 'init' (default) "
                          "to compute it at initialisation in this fold")
@@ -211,6 +215,7 @@ def main(argv=None):
     options = {"outcome_csv": args.outcome_csv, "env_csv": args.env_csv, "input": args.input,
                "label_csv": args.label_csv, "rebuild_weight": args.rebuild_weight,
                "term_weight": args.term_weight, "atlas_dir": args.atlas_dir,
+               "v11_groups": args.v11_groups,
                "pooling": args.pooling, "latent_projection": args.latent_projection}
     run_fold(args.eid, args.run, args.label, args.seed, args.fold, args.data_dir,
              args.out_root, task=args.task, budget=args.budget, n_folds=args.n_folds,
