@@ -4,8 +4,10 @@ V10, V11a, V11b) on the tiny synthetic cohort (CPU), with amendment A5 on
 training side less exactly the validation scorer's pseudo-fold k, records
 those images in its checkpoint, and encodes every image.
 
-The registry leaves open the settings César has not decided (None); the
-smokes fill them with test values through ``find_run``."""
+V3, V3b, V4, V5, V5s3 and V10 run with the settings César approved on
+11 Dec 2026, as the registry holds them (neuro-causal-pfn #111). Only V11's
+groups file is still open (drawn later); the smokes give V11 test networks
+through ``find_run``."""
 import copy
 import csv
 import json
@@ -25,15 +27,7 @@ from tests.test_a5_holdout import _rows, _write
 from tests.test_a5_scored_set import _allsite, _scored
 
 NEW = ["V2", "V3", "V3b", "V4", "V5", "V5s3", "V10", "V11a", "V11b"]
-CASN = {"surrogate": "probability", "xi_network": "head_on_features", "constraint_form": "hinge",
-        "xi_steps_per_step": 1}
 TEST_SETTINGS = {
-    "V3": {"head_input": "mu", "head_noise": "fixed"},
-    "V3b": {"head_input": "mu"},
-    "V4": {"label_dropout": 0.5, "hidden_label_input": "zero_and_flag", "latent_split": "none",
-           "label_likelihood": "gaussian_exp_scale", "validation_label": "hidden"},
-    "V5": CASN, "V5s3": CASN,
-    "V10": {"prior_hidden": [8], "encoder_reads_u": "features"},
     "V11a": {"train_networks": {"receptor": [1, 2], "genetics": [3]}},
     "V11b": {"train_networks": {"receptor": [3, 4], "genetics": [1]}},
 }
@@ -41,7 +35,7 @@ TEST_SETTINGS = {
 
 @pytest.fixture
 def filled(monkeypatch):
-    """find_run with the open settings filled by test values."""
+    """find_run with V11's networks given (its groups file is not drawn)."""
     def _find(eid, run=None, label=None):
         spec = find_run(eid, run=run, label=label)
         spec = copy.deepcopy(spec)
@@ -132,14 +126,22 @@ def test_addon_run_holds_out_exactly_the_scored_set(eid, filled, tiny_data, tmp_
         assert tw["term_weight"] * tw["term_init"] == pytest.approx(tw["rec_init"], rel=1e-6)
 
 
-def test_open_settings_stop_the_run(tiny_data, tmp_path):
-    """Without César's answers (the registry as merged), a run with open
-    settings refuses to start."""
+def test_open_settings_stop_the_run(tiny_data, tmp_path, monkeypatch):
+    """A setting still open stops the run: V11a without its drawn groups
+    file refuses to start (pointed at a file that does not exist, so the
+    test holds after the real groups are drawn)."""
     from neurocausalpfn.phase1b.addons import OpenChoiceError
 
+    def _find(eid, run=None, label=None):
+        spec = copy.deepcopy(find_run(eid, run=run, label=label))
+        spec.meta["settings"] = dict(spec.meta.get("settings", {}),
+                                     groups_file=str(tmp_path / "no_groups.json"))
+        return spec
+
+    monkeypatch.setattr(perfold, "find_run", _find)
     _, table_csv, _, k = _setup(tiny_data, tmp_path)
     with pytest.raises(OpenChoiceError):
-        perfold.run_fold("V3", None, None, seed=0, fold=k, data_dir=tiny_data,
+        perfold.run_fold("V11a", None, None, seed=0, fold=k, data_dir=tiny_data,
                          out_root=str(tmp_path / "o"), n_folds=3, overrides=SMOKE_OVERRIDES,
                          device="cpu", fold_table_csv=table_csv,
-                         options={"label_csv": _labels(tmp_path / "labels.csv")})
+                         options={"atlas_dir": _atlas(str(tmp_path / "atlas"))})
