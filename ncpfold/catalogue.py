@@ -48,10 +48,12 @@ STUDY_EIDS: List[str] = [
 #   V1 = E13a (E1-bin), run with the 32-epoch ``published`` budget;
 #   V6 (P1, NIHSS prediction), V7 (y-aware contrastive), V8 (V7 + rebuild),
 #   V9 (masked autoencoder + per-fold PCA readout): 32 epochs from the registry.
+#   V6b (amendment A2): V7's twin with a regression head on NIHSS and age in
+#   place of the y-aware loss; same adapter as V7.
 #   V2, V3, V3b, V4, V5, V5s3, V10, V11a, V11b: E1-bin plus one element
 #   (phase1b.train_addon), 32 epochs from the registry.
 # Amendment A5 applies to every id here by default (perfold.run_fold).
-PHASE1B_EIDS: List[str] = ["E13a", "V6", "V7", "V8", "V9",
+PHASE1B_EIDS: List[str] = ["E13a", "V6", "V7", "V8", "V9", "V6b",
                            "V2", "V3", "V3b", "V4", "V5", "V5s3", "V10", "V11a", "V11b"]
 EXCLUDED_EIDS = {"E0": "replica builtins", "E8": "needs clinical CSV",
                  "E5c": "needs clinical CSV", "E12": "Phase 2 (not an encoder)"}

@@ -165,17 +165,63 @@ def rep_meta(rep_dir: str) -> Dict:
                 "task": str(z["task"]), "n_folds": int(z["n_folds"]), "budget": str(z["budget"])}
 
 
+def unit_folds(meta: Dict, rep_dir: str, files: Sequence[str], groups, fold_table,
+               table_md5: Optional[str], test_singles: bool, group_of):
+    """The folds a representation is scored on and the protocol tag of its
+    output, after checking that the fold source given now (image-level, group
+    table or fold table) is the one the encoder was trained with. Shared by the
+    primary scoring and the secondary analyses, so both score the same folds."""
+    n_folds = int(meta.get("n_folds", 10))
+    gmode = meta.get("group_mode") or None
+    if meta.get("fold_source") == "table":
+        if fold_table is None:
+            sys.exit(f"{rep_dir} was trained on folds read from a fold table; pass --fold-table")
+        if meta.get("fold_table_md5") != table_md5:
+            sys.exit(f"{rep_dir}: trained with fold table md5 {meta.get('fold_table_md5')}, "
+                     f"--fold-table has md5 {table_md5}")
+    elif fold_table is not None:
+        sys.exit(f"{rep_dir} was not trained on the fold table's folds; drop --fold-table")
+    elif gmode and groups is None:
+        sys.exit(f"{rep_dir} was trained on group-aware folds ({gmode}); pass --groups")
+    if not gmode and groups is not None:
+        sys.exit(f"{rep_dir} was trained on image-level folds; drop --groups")
+    names = [os.path.basename(f) for f in files]
+    folds = all_folds(len(files), n_folds, names=names, groups=groups, mode=gmode or "giles",
+                      fold_table=fold_table)
+    if test_singles:
+        # evaluate only single-acquisition patients: none of them was in the
+        # training side of its fold's encoder, whatever the group mode
+        folds = restrict_test(folds, singles_mask(names, group_of))
+    protocol = (("table" if fold_table is not None else f"grp-{gmode}" if gmode else "img")
+                + ("-singles" if test_singles else ""))
+    return folds, protocol
+
+
 def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str,
                modality: str = "receptor", scenario_name: str = "ideal",
                deficits=None, with_volume: bool = False, with_nmf: bool = False,
                groups_csv: Optional[str] = None, test_singles: bool = False,
                estimators: Sequence[str] = (), only_estimators: bool = False,
                ensemble: bool = False, ensemble_only: bool = False,
-               fold_table_csv: Optional[str] = None) -> List[Dict]:
+               fold_table_csv: Optional[str] = None, panel: Sequence[str] = (),
+               only_panel: bool = False, dr: bool = False, dr_folds: int = 5,
+               dr_seed: int = 0) -> List[Dict]:
     """``estimators``: extra in-context estimators registered in the main
     package's replica (``causalpfn`` = the off-the-shelf CausalPFN with fixed
     weights, the design's Tier-4 evaluator); they are scored next to the
-    logistic regression and extra trees on the same folds."""
+    logistic regression and extra trees on the same folds.
+
+    ``panel``: tabular foundation models scored as classifiers with the one-
+    and two-model learners (``tabpfn`` = TabPFN, the fixed estimator of the
+    primary scoring as one-model / S-learner); ``only_panel`` drops the
+    logistic regression and extra trees.
+
+    ``dr``: also score the secondary DR-learner (``learner = dr``, rows marked
+    ``analysis = secondary``) for every panel member with a regressor twin
+    (TabPFN: its classifier's probabilities as outcome models, its regressor
+    as final stage), cross-fitted over ``dr_folds`` folds seeded with ``dr_seed``,
+    in the same results table and on the same trials as the S-learner. It never
+    enters the headline selection. Randomised scenarios only."""
     import pandas as pd
 
     classifiers = ["logistic_regression", "extra_trees"]
@@ -191,6 +237,16 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
         classifiers.append(name)
     if only_estimators and estimators:
         classifiers = classifiers[2:]        # the design's Tier 4: the fixed estimator alone
+    if panel:
+        from neurocausalpfn.pfn.panel import REGRESSOR_PANEL, register_panel
+        if dr and not any(p in REGRESSOR_PANEL for p in panel):
+            sys.exit(f"--dr needs a panel member with a regressor ({sorted(REGRESSOR_PANEL)})")
+        register_panel(list(panel), warm_up=True, regressors=dr)
+        classifiers = (classifiers if not only_panel else
+                       [c for c in classifiers if c not in gr.BUILTIN_CLASSIFIERS]) + list(panel)
+    elif dr and not gr.REGRESSORS:
+        sys.exit("--dr needs --panel tabpfn (the DR-learner's final stage uses TabPFN's regressor)")
+    learners = ("one", "two") + (("dr",) if dr else ())
 
     if groups_csv and fold_table_csv:
         sys.exit("--groups and --fold-table are exclusive: the table already fixes the folds")
@@ -222,34 +278,15 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
             ensemble_lookup([fold_lookup(d, len(files)) for d in unit_dirs])
         if lookup.n_folds != n_folds:
             sys.exit(f"{rep_dir}: {lookup.n_folds} folds stored, meta says {n_folds}")
-        gmode = meta.get("group_mode") or None
-        if meta.get("fold_source") == "table":
-            if fold_table is None:
-                sys.exit(f"{rep_dir} was trained on folds read from a fold table; pass --fold-table")
-            if meta.get("fold_table_md5") != table_md5:
-                sys.exit(f"{rep_dir}: trained with fold table md5 {meta.get('fold_table_md5')}, "
-                         f"--fold-table has md5 {table_md5}")
-        elif fold_table is not None:
-            sys.exit(f"{rep_dir} was not trained on the fold table's folds; drop --fold-table")
-        elif gmode and groups is None:
-            sys.exit(f"{rep_dir} was trained on group-aware folds ({gmode}); pass --groups")
-        if not gmode and groups is not None:
-            sys.exit(f"{rep_dir} was trained on image-level folds; drop --groups")
-        names = [os.path.basename(f) for f in files]
-        folds = all_folds(len(files), n_folds, names=names, groups=groups, mode=gmode or "giles",
-                          fold_table=fold_table)
-        if test_singles:
-            # evaluate only single-acquisition patients: none of them was in the
-            # training side of its fold's encoder, whatever the group mode
-            folds = restrict_test(folds, singles_mask(names, group_of))
-
+        folds, protocol = unit_folds(meta, rep_dir, files, groups, fold_table, table_md5,
+                                     test_singles, group_of)
         channel = meta.get("channel", "primary")
-        protocol = ("table" if fold_table is not None else f"grp-{gmode}" if gmode else "img")             + ("-singles" if test_singles else "")
         name = f"{meta['eid']}|{meta['label']}|seed{meta['seed']}|{meta.get('budget', 'chain')}|{channel}|{protocol}"
         print(f"scoring {name} ({task} task, {modality}, {scenario_name}) ...", flush=True)
         res = gr.evaluate_representation(lookup, labels, pairs, scenario,
                                          n_folds=n_folds, deficits=deficits, folds=folds,
-                                         classifiers=classifiers)
+                                         classifiers=classifiers, learners=learners,
+                                         dr_folds=dr_folds, dr_seed=dr_seed)
         res.insert(0, "representation", name)
         agg = gr.headline_row(res)
         row = {"representation": name, "eid": meta["eid"], "label": meta["label"],
@@ -360,6 +397,17 @@ def main(argv=None):
                          "eid/label/budget/channel (latents concatenated fold by fold)")
     ap.add_argument("--ensemble-only", action="store_true",
                     help="with --ensemble: skip the single seeds")
+    ap.add_argument("--panel", nargs="*", default=[],
+                    help="tabular foundation models scored as classifiers, e.g. 'tabpfn' "
+                         "(the primary fixed estimator: TabPFN one-model = S-learner)")
+    ap.add_argument("--only-panel", action="store_true",
+                    help="with --panel: drop the logistic regression and extra trees")
+    ap.add_argument("--dr", action="store_true",
+                    help="secondary analysis: also score the DR-learner (TabPFN classifier "
+                         "probabilities as outcome models, TabPFN regressor as final stage, "
+                         "propensity 0.5, cross-fitted); never selected for the headline")
+    ap.add_argument("--dr-folds", type=int, default=5, help="cross-fitting folds of the DR-learner")
+    ap.add_argument("--dr-seed", type=int, default=0, help="seed of the DR-learner's folds")
     ap.add_argument("--test-singles", action="store_true",
                     help="evaluate only patients with a single image (the paper's evaluation "
                          "set); training sides and stored folds unchanged, so no image of a "
@@ -370,7 +418,9 @@ def main(argv=None):
                with_volume=args.with_volume, with_nmf=args.with_nmf, groups_csv=args.groups,
                test_singles=args.test_singles, estimators=args.estimators,
                only_estimators=args.only_estimators, ensemble=args.ensemble,
-               ensemble_only=args.ensemble_only, fold_table_csv=args.fold_table)
+               ensemble_only=args.ensemble_only, fold_table_csv=args.fold_table,
+               panel=args.panel, only_panel=args.only_panel, dr=args.dr,
+               dr_folds=args.dr_folds, dr_seed=args.dr_seed)
 
 
 if __name__ == "__main__":

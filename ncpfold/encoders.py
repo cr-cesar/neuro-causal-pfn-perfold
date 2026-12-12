@@ -9,8 +9,18 @@ listing, so both sides of the fold are encoded by the same frozen model).
 
 Which weights encode: for the VAE family the best-validation checkpoint the
 trainer wrote (``vae_<rep>.pt``, the same file the Phase-1 replica
-certification exported from); for the other trainers their single checkpoint
-(final epoch, the only one they keep).
+certification exported from); for the other Phase 1 trainers their single
+checkpoint (final epoch, the only one they keep).
+
+Phase 1b checkpoint rule (approved 11 Dec 2026; main package
+``utils.checkpoint_rule``): every Phase 1b run (V1 = E13a, V2 to V11b) encodes
+with the epoch of lowest loss on a 10 % inner split of the fold's encoder
+training maps, drawn before training from the recorded seed; the encoder
+trains on the other 90 %. Under A5 the validation images are not in the
+training folder, and the trainer also checks the held-out list against its
+maps before it splits. ``meta.json`` records, per encoder, the best epoch,
+every epoch's inner loss and the split (seed, sizes, sha1 of each part's file
+names, whether the held-out list was checked).
 
 Phase 1b (F6), ``options`` of ``train_and_encode``:
 - ``outcome_csv`` / ``env_csv``: the label file (id,outcome) of the objectives
@@ -23,7 +33,7 @@ Phase 1b (F6), ``options`` of ``train_and_encode``:
   reads the same map(s). The VAE family takes its input from the registry.
 - ``pooling`` / ``latent_projection``: the masked autoencoder's export readout.
   Phase 1's (mean token through the untrained ``to_latent``) is refused.
-- ``label_csv``: the Phase 1b label file (id, nihss[, age]) of V6, V7, V8;
+- ``label_csv``: the Phase 1b label file (id, nihss[, age]) of V6, V6b, V7, V8;
   required by them; images without the needed labels are left out of
   training (and still encoded).
 - ``rebuild_weight``: V8's frozen 1 : 1 weight from the pilot, or "init" (the
@@ -128,7 +138,21 @@ def _note(record: Optional[Dict], model, checkpoint: str, export_path: List[str]
         "held_out_in_checkpoint": (prov.get("held_out") or {}).get("n"),   # A5, None when off
         "export_path_parameters": len(export_path),
         "export_path_trained": True,
+        "checkpoint_rule": _rule_note(getattr(model, "checkpoint_rule", None)),
     })
+
+
+def _rule_note(rule: Optional[Dict]) -> Optional[Dict]:
+    """The Phase 1b checkpoint rule's record (None for Phase 1 trainers)."""
+    if not rule:
+        return None
+    split = rule.get("inner_split", {})
+    return {"best_epoch": rule.get("best_epoch"), "best_inner_loss": rule.get("best_inner_loss"),
+            "inner_losses": list(rule.get("inner_losses", [])),
+            "every_epoch_saved": rule.get("every_epoch_saved"),
+            "inner_split": {k: split.get(k) for k in ("seed", "frac", "n_maps", "n_train", "n_inner",
+                                                      "inner_files_sha1", "train_files_sha1",
+                                                      "held_out_checked", "inner_loss_rng_seed")}}
 
 
 def _check_and_note(model, ds, n_inputs: int, device, record, checkpoint: str, what: str) -> None:
@@ -256,6 +280,8 @@ def _vae_cfg(meta: Dict, rep: str, zdim: int, seed: int, out_dir: str,
         cfg["vae"]["beta_max"] = float(meta["beta_max"])
     if "select_after_warmup" in meta:
         cfg["vae"]["select_after_warmup"] = bool(meta["select_after_warmup"])
+    if "checkpoint_rule" in meta:                    # V1 (E13a): the Phase 1b rule
+        cfg["checkpoint_rule"] = meta["checkpoint_rule"]
     cfg["vae"]["use_daft"] = False
     cfg["vae"]["use_ard"] = bool(meta.get("use_ard", False))
     cfg["vae"]["use_pns"] = bool(meta.get("use_pns", False))
@@ -474,7 +500,10 @@ def _predict(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, overr
 
 def _yaware(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, overrides, device,
             options=None, record=None):
-    """V7 (and V8 with ``rebuild``): y-aware contrastive on NIHSS and age."""
+    """V7 (and V8 with ``rebuild``): y-aware contrastive on NIHSS and age.
+    V6b (``objective = "regression"``, amendment A2): the same run with a
+    squared-error regression head on NIHSS and age in place of the y-aware
+    loss; everything else, the exported code included, is V7's."""
     from neurocausalpfn.phase1b.train_yaware import full_config, run_yaware
 
     options = options or {}
@@ -484,6 +513,7 @@ def _yaware(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, overri
     cfg["label_columns"] = list(spec.meta.get("label_columns", ["nihss", "age"]))
     cfg["model"]["zdim"] = int(spec.meta.get("zdim", 50))
     cfg["model"]["rebuild"] = bool(spec.meta.get("rebuild", False))
+    cfg["loss"]["objective"] = spec.meta.get("objective", "yaware")
     cfg["loss"]["tau"] = float(spec.meta.get("tau", 0.1))
     cfg["loss"]["sigma"] = float(spec.meta.get("sigma", 1.0))
     if "rebuild_weight" in options:
@@ -499,7 +529,8 @@ def _yaware(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, overri
     model, _ = run_yaware(cfg)
     model = model.to(device).eval()
     ds, names = _disco_dataset(full_dirs, cfg["data"]["resolution"])
-    ckpt = "yaware_rebuild.pt" if cfg["model"]["rebuild"] else "yaware.pt"
+    ckpt = ("regression.pt" if cfg["loss"]["objective"] == "regression"
+            else "yaware_rebuild.pt" if cfg["model"]["rebuild"] else "yaware.pt")
     _check_and_note(model, ds, 1, device, record, ckpt, f"{spec.label} disconnectome code")
     if record is not None and cfg["model"]["rebuild"]:
         record["term_weights"] = dict((model.checkpoint_provenance or {}).get("term_weights", {}))

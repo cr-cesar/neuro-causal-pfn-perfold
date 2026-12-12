@@ -63,6 +63,15 @@ def test_v6_needs_its_label_file(tiny_data, tmp_path):
                  n_folds=3, overrides=SMOKE_OVERRIDES, device="cpu")
 
 
+def _check_rule(enc, epochs):
+    """The Phase 1b checkpoint rule's record in meta.json."""
+    rule = enc["checkpoint_rule"]
+    assert len(rule["inner_losses"]) == epochs
+    assert rule["best_epoch"] == int(np.argmin(rule["inner_losses"])) + 1
+    split = rule["inner_split"]
+    assert split["n_inner"] >= 1 and split["n_train"] + split["n_inner"] == split["n_maps"]
+
+
 def test_v6_fold(tiny_data, tmp_path):
     out = str(tmp_path / "out")
     path = run_fold("V6", None, None, seed=0, fold=1, data_dir=tiny_data, out_root=out, n_folds=3,
@@ -72,6 +81,7 @@ def test_v6_fold(tiny_data, tmp_path):
     enc = _meta(path)["training"]["encoders"][0]
     assert enc["checkpoint"] == "predict.pt" and enc["export_path_trained"]
     assert enc["epochs_planned"] == 2 and enc["label_files"]["outcome_csv"]["md5"]
+    _check_rule(enc, 2)
 
 
 def test_v6_epochs_come_from_the_registry_not_the_budget(tmp_path):
@@ -94,6 +104,7 @@ def test_v7_and_v8_folds(tiny_data, tmp_path):
         _check(path, 2, 50)
         meta = _meta(path)
         assert meta["training"]["encoders"][0]["export_path_trained"]
+        _check_rule(meta["training"]["encoders"][0], 2)
         if eid == "V8":
             tw = meta["training"]["term_weights"]
             assert abs(tw["rebuild_weight"] * tw["rebuild_init"] - tw["yaware_init"]) < 1e-6 * tw["yaware_init"]
@@ -109,12 +120,35 @@ def test_v7_and_v8_folds(tiny_data, tmp_path):
                  options={"label_csv": labels, "rebuild_weight": "0.25"})
 
 
+def test_v6b_fold_is_v7s_twin(tiny_data, tmp_path):
+    """V6b (amendment A2): V7's adapter and trainer with the regression
+    objective; same exported code width, channel and checkpoint rule."""
+    v6b, v7 = find_run("V6b"), find_run("V7")
+    assert "V6b" in PHASE1B_EIDS and v6b.kind == v7.kind == "yaware"
+    assert v6b.meta["objective"] == "regression" and v6b.meta["rebuild"] is False
+    labels = _labels(tmp_path / "labels.csv")
+    path = run_fold("V6b", None, None, seed=0, fold=1, data_dir=tiny_data, out_root=str(tmp_path / "V6b"),
+                    n_folds=3, overrides=dict(SMOKE_OVERRIDES, epochs=1), device="cpu",
+                    options={"label_csv": labels})
+    _check(path, 1, 50)                                   # V7's code: 50-d disconnectome
+    enc = _meta(path)["training"]["encoders"][0]
+    assert enc["export_path_trained"]
+    found = [f for _, _, fs in os.walk(str(tmp_path / "V6b")) for f in fs]
+    assert "regression.pt" in found and "history_regression.json" in found
+    # V6b has no rebuild term, so the pilot weight option is refused, as for V7
+    with pytest.raises(ValueError):
+        run_fold("V6b", None, None, seed=0, fold=0, data_dir=tiny_data, out_root=str(tmp_path / "V6bb"),
+                 n_folds=3, overrides=SMOKE_OVERRIDES, device="cpu",
+                 options={"label_csv": labels, "rebuild_weight": "0.25"})
+
+
 def test_v9_fold_pca_on_the_training_side(tiny_data, tmp_path):
     out = str(tmp_path / "out")
     path = run_fold("V9", None, None, seed=0, fold=0, data_dir=tiny_data, out_root=out, n_folds=3,
                     overrides=dict(MAE_SMOKE, epochs=2), device="cpu")
     _check(path, 0, 3)
     meta = _meta(path)
+    _check_rule(meta["training"]["encoders"][0], 2)
     ro = meta["training"]["readout"]
     tr, _ = fold_indices(N_IMAGES, 0, 3)
     assert ro["kind"] == "pca" and ro["fitted_on"] == len(tr) and ro["components"] == 3

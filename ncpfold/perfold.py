@@ -178,7 +178,7 @@ def main(argv=None):
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--hold-out-validation", default="auto", choices=["auto", "on", "off"],
                     help="amendment A5: keep validation pseudo-fold K out of fold K's encoder "
-                         "training set; auto = on for the Phase 1b runs (E13a, V6-V9), off for "
+                         "training set; auto = on for the Phase 1b runs (catalogue.PHASE1B_EIDS), off for "
                          "the Phase 1 study")
     ap.add_argument("--validation-table", default=None,
                     help="A5: the fold table the validation scorer reads (filename,group,rank,fold); "
@@ -190,7 +190,7 @@ def main(argv=None):
                     help="id,env CSV: the environment of E10b; required by it")
     ap.add_argument("--label-csv", default=None,
                     help="id,nihss[,age][,site] CSV: the labels of the Phase 1b runs V3, V3b, V4, V5, V5s3, "
-                         "V6, V7, V8, V10; required by them")
+                         "V6, V6b, V7, V8, V10; required by them")
     ap.add_argument("--term-weight", default=None,
                     help="add-on runs (V3, V3b, V4, V5, V5s3, V11a, V11b): the 1:1 weight of the "
                          "added term frozen from the pilot, or 'init' (default) to compute it in this fold")
