@@ -23,7 +23,7 @@ Phase 1b (F6), ``options`` of ``train_and_encode``:
   reads the same map(s). The VAE family takes its input from the registry.
 - ``pooling`` / ``latent_projection``: the masked autoencoder's export readout.
   Phase 1's (mean token through the untrained ``to_latent``) is refused.
-- ``label_csv``: the Phase 1b label file (id, nihss[, age]) of V6, V7, V8;
+- ``label_csv``: the Phase 1b label file (id, nihss[, age]) of V6, V6b, V7, V8;
   required by them; images without the needed labels are left out of
   training (and still encoded).
 - ``rebuild_weight``: V8's frozen 1 : 1 weight from the pilot, or "init" (the
@@ -471,7 +471,10 @@ def _predict(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, overr
 
 def _yaware(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, overrides, device,
             options=None, record=None):
-    """V7 (and V8 with ``rebuild``): y-aware contrastive on NIHSS and age."""
+    """V7 (and V8 with ``rebuild``): y-aware contrastive on NIHSS and age.
+    V6b (``objective = "regression"``, amendment A2): the same run with a
+    squared-error regression head on NIHSS and age in place of the y-aware
+    loss; everything else, the exported code included, is V7's."""
     from neurocausalpfn.phase1b.train_yaware import full_config, run_yaware
 
     options = options or {}
@@ -481,6 +484,7 @@ def _yaware(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, overri
     cfg["label_columns"] = list(spec.meta.get("label_columns", ["nihss", "age"]))
     cfg["model"]["zdim"] = int(spec.meta.get("zdim", 50))
     cfg["model"]["rebuild"] = bool(spec.meta.get("rebuild", False))
+    cfg["loss"]["objective"] = spec.meta.get("objective", "yaware")
     cfg["loss"]["tau"] = float(spec.meta.get("tau", 0.1))
     cfg["loss"]["sigma"] = float(spec.meta.get("sigma", 1.0))
     if "rebuild_weight" in options:
@@ -496,7 +500,8 @@ def _yaware(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, overri
     model, _ = run_yaware(cfg)
     model = model.to(device).eval()
     ds, names = _disco_dataset(full_dirs, cfg["data"]["resolution"])
-    ckpt = "yaware_rebuild.pt" if cfg["model"]["rebuild"] else "yaware.pt"
+    ckpt = ("regression.pt" if cfg["loss"]["objective"] == "regression"
+            else "yaware_rebuild.pt" if cfg["model"]["rebuild"] else "yaware.pt")
     _check_and_note(model, ds, 1, device, record, ckpt, f"{spec.label} disconnectome code")
     if record is not None and cfg["model"]["rebuild"]:
         record["term_weights"] = dict((model.checkpoint_provenance or {}).get("term_weights", {}))

@@ -109,6 +109,28 @@ def test_v7_and_v8_folds(tiny_data, tmp_path):
                  options={"label_csv": labels, "rebuild_weight": "0.25"})
 
 
+def test_v6b_fold_is_v7s_twin(tiny_data, tmp_path):
+    """V6b (amendment A2): V7's adapter and trainer with the regression
+    objective; same exported code width, channel and checkpoint rule."""
+    v6b, v7 = find_run("V6b"), find_run("V7")
+    assert "V6b" in PHASE1B_EIDS and v6b.kind == v7.kind == "yaware"
+    assert v6b.meta["objective"] == "regression" and v6b.meta["rebuild"] is False
+    labels = _labels(tmp_path / "labels.csv")
+    path = run_fold("V6b", None, None, seed=0, fold=1, data_dir=tiny_data, out_root=str(tmp_path / "V6b"),
+                    n_folds=3, overrides=dict(SMOKE_OVERRIDES, epochs=1), device="cpu",
+                    options={"label_csv": labels})
+    _check(path, 1, 50)                                   # V7's code: 50-d disconnectome
+    enc = _meta(path)["training"]["encoders"][0]
+    assert enc["export_path_trained"]
+    found = [f for _, _, fs in os.walk(str(tmp_path / "V6b")) for f in fs]
+    assert "regression.pt" in found and "history_regression.json" in found
+    # V6b has no rebuild term, so the pilot weight option is refused, as for V7
+    with pytest.raises(ValueError):
+        run_fold("V6b", None, None, seed=0, fold=0, data_dir=tiny_data, out_root=str(tmp_path / "V6bb"),
+                 n_folds=3, overrides=SMOKE_OVERRIDES, device="cpu",
+                 options={"label_csv": labels, "rebuild_weight": "0.25"})
+
+
 def test_v9_fold_pca_on_the_training_side(tiny_data, tmp_path):
     out = str(tmp_path / "out")
     path = run_fold("V9", None, None, seed=0, fold=0, data_dir=tiny_data, out_root=out, n_folds=3,
