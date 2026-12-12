@@ -101,9 +101,10 @@ def test_no_validation_image_of_pseudo_fold_k_reaches_fold_k_encoder(tiny_data, 
 
 
 def _safe(n_train, batch=4, val_frac=0.1):
-    """The VAE trainer splits off int(val_frac * n) for validation; a last
-    training batch of one image cannot pass batch normalisation."""
-    return (n_train - int(val_frac * n_train)) % batch != 1
+    """The VAE trainer splits off max(1, int(val_frac * n)) for its inner
+    split (the checkpoint rule); a last training batch of one image cannot
+    pass batch normalisation."""
+    return (n_train - max(1, int(val_frac * n_train))) % batch != 1
 
 
 def _fold_with_safe_batches(names, rows, table, n_folds):
@@ -138,6 +139,10 @@ def test_phase1b_runs_apply_a5_by_default_and_record_it(tiny_data, tmp_path):
     meta = json.load(open(os.path.join(os.path.dirname(npz), "meta.json")))
     assert meta["training"]["held_out"]["n"] == len(held)
     assert meta["training"]["encoders"][0]["held_out_in_checkpoint"] == len(held)
+    # the checkpoint rule's inner split was checked against the held-out list
+    # and covers exactly the encoder's training folder
+    split = meta["training"]["encoders"][0]["checkpoint_rule"]["inner_split"]
+    assert split["held_out_checked"] is True and split["n_maps"] == len(linked)
 
 
 def test_phase1_study_is_unchanged_and_a5_needs_a_table(tiny_data, tmp_path):
