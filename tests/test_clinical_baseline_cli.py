@@ -45,12 +45,14 @@ def test_clinical_baseline_end_to_end(tmp_path, monkeypatch, sk_test):
     clin = tmp_path / "clinical.csv"
     pd.DataFrame(rows).to_csv(clin, index=False)
 
+    # complete case (the 11 Dec rule, still available)
     res, tri, paired = cbl.run(rep, data_dir, "unused", str(clin), str(tmp_path / "out"),
-                               deficits=[1], classifier=sk_test, register=False)
+                               deficits=[1], classifier=sk_test, register=False,
+                               require=["nihss", "age", "sex"])
     assert list(tri["split"]) == ["receptor", "genetics"]
     assert (tri["n_enrolled"] == len(names)).all()
     assert (tri["n_dropped"] == n_missing).all()
-    assert (tri["n_complete"] == len(names) - n_missing).all()
+    assert (tri["n_kept"] == len(names) - n_missing).all()
     done = res[res["skipped"] == ""]
     assert (done.groupby(["split", "fold"])["subset_md5"].nunique() == 1).all()
     assert (done.groupby(["split", "fold"])["features"].size() == 3).all()
@@ -60,6 +62,20 @@ def test_clinical_baseline_end_to_end(tmp_path, monkeypatch, sk_test):
     for f in ("clinical_results.csv", "clinical_trials.csv", "clinical_paired.csv"):
         assert os.path.isfile(out / f)
     assert (pd.read_csv(out / "clinical_trials.csv")["analysis"] == "secondary: clinical baseline").all()
+
+    # the 12 Dec rule: NIHSS required, a missing sex passed as missing (the
+    # TEST-ONLY forest takes nan, as TabPFN-3.5 does)
+    no_nihss = sum(1 for i in range(len(names)) if i % 7 == 0 or (i % 13 == 0 and i % 11))
+    res2, tri2, _ = cbl.run(rep, data_dir, "unused", str(clin), str(tmp_path / "out2"),
+                            deficits=[1], classifier=sk_test, register=False, allow_missing=True)
+    assert (tri2["n_dropped"] == no_nihss).all()
+    assert (tri2["n_kept_missing_sex"] > 0).all()
+    assert set(res2.loc[res2["skipped"] == "", "require"]) == {"nihss"}
+    # without native missing values the rule comes from the counts: sex loses > 5 % here
+    res3, tri3, _ = cbl.run(rep, data_dir, "unused", str(clin), str(tmp_path / "out3"),
+                            deficits=[1], classifier=sk_test, register=False)
+    done3 = res3[res3["skipped"] == ""]
+    assert set(done3["require"]) == {"nihss+age"} and set(done3["dropped_vars"]) == {"sex"}
 
 
 def test_soop_hook_is_not_implemented(tmp_path, monkeypatch, sk_test):

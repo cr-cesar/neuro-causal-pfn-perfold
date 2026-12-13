@@ -5,8 +5,10 @@
         --fold-table <fold_table.csv> --test-singles --out-root outputs_perfold
 
 Secondary, not decisive. On one representation (V1's per-fold latents), in
-each of the 32 trials (16 networks x the receptor and genetics splits), only
-the patients with NIHSS, age and sex all recorded are kept, and the fixed
+each of the 32 trials (16 networks x the receptor and genetics splits), the
+patients with NIHSS recorded are kept (rule of 12 Dec 2026: NIHSS required;
+a missing age or sex is passed as missing, since TabPFN-3.5 takes missing
+values; see ``neurocausalpfn.prior.clinical_baseline``), and the fixed
 estimator of the primary scoring (TabPFN as an S-learner: classifier
 ``tabpfn``, one-model learner, the panel's settings) is fitted three times on
 that same subset: latents alone, clinical variables alone, latents plus
@@ -26,7 +28,7 @@ Outputs under ``<out-root>/secondary/clinical_baseline/<eid>/<label>/seed<S>/``:
 - ``clinical_results.csv``: one row per (split, network, fold, feature set),
   counts and every PEHE column;
 - ``clinical_trials.csv``: one row per trial: patients enrolled on the
-  evaluation side, kept (all three variables) and dropped; the mean training
+  evaluation side, kept, dropped, and kept with age or sex missing; the mean training
   count per fold, overall and per arm; PEHE (paper scale) of the three fits;
 - ``clinical_paired.csv``: the primary scoring's paired interval
   (``neurocausalpfn.eval.paired``) for latents vs clinical, latents+clinical
@@ -54,7 +56,12 @@ def run(rep_dir: str, data_dir: str, atlas_dir: str, clinical_path: str, out_roo
         clinical_source: str = "table", modalities: Sequence[str] = ("receptor", "genetics"),
         scenario_name: str = "ideal", deficits=None, groups_csv: Optional[str] = None,
         fold_table_csv: Optional[str] = None, test_singles: bool = False,
-        classifier: str = "tabpfn", learner: str = "one", register: bool = True):
+        classifier: str = "tabpfn", learner: str = "one", register: bool = True,
+        require: Optional[Sequence[str]] = None, drop: Optional[Sequence[str]] = None,
+        allow_missing: Optional[bool] = None):
+    """``require`` / ``drop`` None: the rule is chosen from the counts alone
+    (``cb.choose_rule``): NIHSS only when the estimator takes missing values,
+    otherwise César's 5 % / 20 % fallback."""
     import pandas as pd
 
     if groups_csv and fold_table_csv:
@@ -73,8 +80,17 @@ def run(rep_dir: str, data_dir: str, atlas_dir: str, clinical_path: str, out_roo
         sys.exit(f"no images under {images_dir}")
     names = [os.path.basename(f) for f in files]
     clinical = cb.CLINICAL_SOURCES[clinical_source](clinical_path, names)
-    n_ok = int(cb.complete_mask(clinical).sum())
-    print(f"clinical: {n_ok} of {len(files)} images have NIHSS, age and sex", flush=True)
+    counts = cb.option_counts(clinical)
+    print(f"clinical, of {len(files)} images: " + ", ".join(f"{k} {v}" for k, v in counts.items()),
+          flush=True)
+    if allow_missing is None:
+        allow_missing = classifier in cb.NAN_NATIVE
+    if require is None:
+        require, auto_drop, reason = cb.choose_rule(counts, nan_native=allow_missing)
+        drop = auto_drop if drop is None else drop
+        print(f"keep rule: require {'+'.join(require)}; drop {'+'.join(drop) or 'nothing'} ({reason})",
+              flush=True)
+    drop = tuple(drop or ())
 
     groups = load_groups(groups_csv)
     fold_table = load_fold_table(fold_table_csv)
@@ -92,7 +108,8 @@ def run(rep_dir: str, data_dir: str, atlas_dir: str, clinical_path: str, out_roo
         print(f"clinical baseline: {meta['eid']}|{meta['label']}|seed{meta['seed']} "
               f"({modality}, {scenario_name}, {protocol}) ...", flush=True)
         res = cb.evaluate_clinical_baseline(lookup, clinical, labels, pairs, scenario, folds,
-                                            deficits=deficits, classifier=classifier, learner=learner)
+                                            deficits=deficits, classifier=classifier, learner=learner,
+                                            require=require, drop=drop, allow_missing=allow_missing)
         res.insert(0, "split", modality)
         results.append(res)
         trials.append(cb.per_trial(res, modality))
@@ -136,13 +153,18 @@ def main(argv=None):
                     help="the primary scoring's fixed estimator (default tabpfn)")
     ap.add_argument("--learner", default="one", choices=["one", "two"],
                     help="one = S-learner (primary), two = T-learner")
+    ap.add_argument("--require", nargs="+", default=None, choices=list(cb.CLINICAL_COLUMNS),
+                    help="variables a patient must have (must include nihss); default: chosen "
+                         "from the counts (nihss only with TabPFN-3.5)")
+    ap.add_argument("--drop", nargs="*", default=None, choices=["age", "sex"],
+                    help="clinical variables left out of the features")
     ap.add_argument("--out-root", default="outputs_perfold")
     args = ap.parse_args(argv)
     run(args.rep, args.data_dir, args.atlas_dir, args.clinical, args.out_root,
         clinical_source=args.clinical_source, modalities=args.modalities,
         scenario_name=args.scenario, deficits=args.deficits, groups_csv=args.groups,
         fold_table_csv=args.fold_table, test_singles=args.test_singles,
-        classifier=args.classifier, learner=args.learner)
+        classifier=args.classifier, learner=args.learner, require=args.require, drop=args.drop)
 
 
 if __name__ == "__main__":
