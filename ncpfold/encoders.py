@@ -40,7 +40,10 @@ Phase 1b (F6), ``options`` of ``train_and_encode``:
   default) to compute it at initialisation in this fold.
 - ``term_weight``: the same for the added term of the add-on runs (V3, V3b,
   V4, V5, V5s3, V11a, V11b); ``atlas_dir``: the trial atlas folder V11 reads
-  its targets from.
+  its targets from; ``v11_groups``: the groups file V11a/V11b read their
+  training networks from (drawn by the main package's
+  ``phase1b.v11_groups``; default the registry's path; the run refuses
+  while the file does not exist).
 Phase 1b runs (kinds ``predict``, ``yaware``, ``mae_pca``, ``addon``) take
 their epochs from the registry (32), whatever the budget. The add-on runs
 (V2, V3, V3b, V4, V5, V5s3, V10, V11a, V11b) are E1-bin plus one element,
@@ -75,7 +78,7 @@ CHAIN_VAE_EPOCHS = 200
 OPTION_KINDS = {"input": ("mae", "dscm", "contrastive"),
                 "pooling": ("mae",), "latent_projection": ("mae",),
                 "label_csv": ("predict", "yaware", "addon"), "rebuild_weight": ("yaware",),
-                "term_weight": ("addon",), "atlas_dir": ("addon",)}
+                "term_weight": ("addon",), "atlas_dir": ("addon",), "v11_groups": ("addon",)}
 PHASE1B_KINDS = ("predict", "yaware", "mae_pca", "addon")
 INPUTS = ("lesion", "disconnectome", "both")
 INPUT_CHANNEL = {"lesion": "lesion", "disconnectome": "disconnectome", "both": "both"}
@@ -598,8 +601,10 @@ def _addon(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, overrid
     settings = copy.deepcopy(m.get("settings", {}))
     if m["element"] == "coverage":
         settings["atlas_dir"] = options.get("atlas_dir")
-    elif "atlas_dir" in options:
-        raise ValueError(f"{spec.label}: --atlas-dir applies to V11a/V11b only")
+        if options.get("v11_groups"):
+            settings["groups_file"] = options["v11_groups"]
+    elif "atlas_dir" in options or "v11_groups" in options:
+        raise ValueError(f"{spec.label}: --atlas-dir and --v11-groups apply to V11a/V11b only")
     cfg["element"] = {"kind": m["element"], "settings": settings}
     if "term_weight" in options:
         tw = options["term_weight"]
