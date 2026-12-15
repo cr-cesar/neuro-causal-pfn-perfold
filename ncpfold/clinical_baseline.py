@@ -64,84 +64,18 @@ from typing import Optional, Sequence
 from neurocausalpfn.prior import clinical_baseline as cb
 from neurocausalpfn.prior import giles_replica as gr
 
-from .folds import (file_md5, list_images, load_fold_table, load_groups, modality_dirs, task_dir,
-                    validation_pseudo_folds)
-from .score import cached_labels, fold_lookup, rep_meta, unit_folds
+from .folds import file_md5, list_images, load_fold_table, load_groups, modality_dirs, task_dir
+# validation_folds lives in score (shared with the primary scoring since 15 Dec);
+# re-exported here so earlier callers keep working
+from .score import SCORE_ON, cached_labels, fold_lookup, rep_meta, unit_folds, validation_folds  # noqa: F401
 
 SITES = ("UCLH", "KCH")
-SCORE_ON = ("test", "validation")
 
 
 def site_of(name: str) -> str:
     """The site of a map from its file name: the KCH maps are the BIDS-named
     ones (``sub-...``); every other map is UCLH."""
     return "KCH" if os.path.basename(str(name)).startswith("sub-") else "UCLH"
-
-
-def validation_folds(rep_dir: str, names: Sequence[str], validation_table, n_validation: int,
-                     meta: dict):
-    """Folds and latent lookup for scoring on the validation images.
-
-    Fold k: evaluation side = validation pseudo-fold k, training side = the
-    stored fold k's training side without pseudo-fold k; fold k's test images
-    are on neither side. Every latent comes from the stored ``Ztr`` of fold k,
-    computed by an encoder that, under amendment A5, never trained on
-    pseudo-fold k. Stops if the validation count is not ``n_validation``, if
-    a pseudo-fold is not inside its fold's training side, or if the folder's
-    A5 record (``meta.json``: ``training.held_out``) is absent or does not
-    match the pseudo-fold computed now."""
-    import glob
-    import hashlib
-
-    import numpy as np
-
-    n = len(names)
-    n_folds = int(meta.get("n_folds", 10))
-    pf = validation_pseudo_folds(names, n_folds, validation_table=validation_table)
-    if int((pf >= 0).sum()) != n_validation:
-        sys.exit(f"the validation table gives {int((pf >= 0).sum())} validation images, "
-                 f"expected {n_validation}: wrong table?")
-    held = (meta.get("training") or {}).get("held_out")
-    if not held:
-        sys.exit(f"{rep_dir} carries no amendment A5 record: its encoder may have trained on the "
-                 "validation images, which cannot then be scored")
-    stored = {}
-    for path in sorted(glob.glob(os.path.join(glob.escape(rep_dir), "fold*.npz"))):
-        with np.load(path, allow_pickle=False) as z:
-            tr, te = z["tr_idx"].copy(), z["te_idx"].copy()
-            k = int(z["fold"]) if "fold" in z.files else int(os.path.basename(path)[4:-4])
-            if len(tr) + len(te) != n:
-                sys.exit(f"{path}: covers {len(tr) + len(te)} images, expected {n}")
-            stored[k] = (tr, z["Ztr"].copy())
-    if sorted(stored) != list(range(n_folds)):
-        sys.exit(f"{rep_dir}: folds {sorted(stored)} stored, expected 0..{n_folds - 1}")
-    k_rec = int(held["fold"])
-    rec_idx = np.flatnonzero(pf == k_rec)
-    rec_sha = hashlib.sha1("\n".join(sorted(names[i] for i in rec_idx)).encode()).hexdigest()
-    if int(held["n"]) != len(rec_idx) or held.get("files_sha1") != rec_sha:
-        sys.exit(f"{rep_dir}: the A5 record of fold {k_rec} ({held['n']} images) does not match "
-                 f"validation pseudo-fold {k_rec} of this table ({len(rec_idx)} images)")
-    folds, by_first = [], {}
-    for k in range(n_folds):
-        tr, Ztr = stored[k]
-        te_k = np.flatnonzero(pf == k)
-        if not len(te_k):
-            sys.exit(f"validation pseudo-fold {k} is empty")
-        if not np.isin(te_k, tr).all():
-            sys.exit(f"{rep_dir}: validation pseudo-fold {k} is not inside fold {k}'s training side")
-        tr_k = tr[~np.isin(tr, te_k)]
-        folds.append((tr_k, te_k))
-        by_first[int(te_k[0])] = (tr_k, te_k, {int(i): p for p, i in enumerate(tr)}, Ztr)
-
-    def _lookup(tr_idx, te_idx):
-        hit = by_first.get(int(te_idx[0]))
-        if hit is None or not (np.array_equal(hit[0], tr_idx) and np.array_equal(hit[1], te_idx)):
-            sys.exit(f"{rep_dir}: requested split is not a validation fold")
-        pos, Ztr = hit[2], hit[3]
-        return Ztr[[pos[int(i)] for i in tr_idx]], Ztr[[pos[int(i)] for i in te_idx]]
-
-    _lookup.n_folds = n_folds
-    return folds, _lookup
 
 
 def site_counts(res, clinical, labels, folds, require, split: str, names: Sequence[str]):
