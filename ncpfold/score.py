@@ -281,8 +281,15 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
                only_panel: bool = False, dr: bool = False, dr_folds: int = 5,
                dr_seed: int = 0, score_on: str = "test",
                validation_table_csv: Optional[str] = None,
-               n_validation: int = 1291) -> List[Dict]:
-    """``estimators``: extra in-context estimators registered in the main
+               n_validation: int = 1291, save_predictions: bool = False) -> List[Dict]:
+    """``save_predictions``: also write ``replica_predictions.csv.gz`` beside
+    ``replica_results.csv``: one row per scored image, deficit, fold,
+    classifier and learner (``giles_replica.evaluate_representation``'s
+    ``collect_preds``), so that the scoring can be recomputed on a subset of
+    the scored images, paired with the full set, without refitting
+    (``ncpfold.subset_pehe``). The results table is unchanged.
+
+    ``estimators``: extra in-context estimators registered in the main
     package's replica (``causalpfn`` = the off-the-shelf CausalPFN with fixed
     weights, the design's Tier-4 evaluator); they are scored next to the
     logistic regression and extra trees on the same folds.
@@ -308,6 +315,14 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
     tag ends in ``-validation``. Single folders only: no seed ensemble, no
     volume or NMF reference, no ``test_singles``."""
     import pandas as pd
+
+    if save_predictions:
+        import inspect
+        params = inspect.signature(gr.evaluate_representation).parameters
+        if "collect_preds" not in params and not any(
+                q.kind is inspect.Parameter.VAR_KEYWORD for q in params.values()):
+            sys.exit("--save-predictions needs the core package with "
+                     "evaluate_representation(collect_preds=...): update neuro-causal-pfn")
 
     classifiers = ["logistic_regression", "extra_trees"]
     for name in estimators:
@@ -389,10 +404,12 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
         channel = meta.get("channel", "primary")
         name = f"{meta['eid']}|{meta['label']}|seed{meta['seed']}|{meta.get('budget', 'chain')}|{channel}|{protocol}"
         print(f"scoring {name} ({task} task, {modality}, {scenario_name}) ...", flush=True)
+        preds = [] if save_predictions else None
+        extra = {"collect_preds": preds} if save_predictions else {}
         res = gr.evaluate_representation(lookup, labels, pairs, scenario,
                                          n_folds=n_folds, deficits=deficits, folds=folds,
                                          classifiers=classifiers, learners=learners,
-                                         dr_folds=dr_folds, dr_seed=dr_seed)
+                                         dr_folds=dr_folds, dr_seed=dr_seed, **extra)
         res.insert(0, "representation", name)
         agg = gr.headline_row(res)
         row = {"representation": name, "eid": meta["eid"], "label": meta["label"],
@@ -406,6 +423,10 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
                                + ("-validation" if on_validation else ""))
         os.makedirs(out_dir, exist_ok=True)
         res.to_csv(os.path.join(out_dir, "replica_results.csv"), index=False)
+        if save_predictions:
+            P = pd.DataFrame(preds)
+            P.insert(0, "representation", name)
+            P.to_csv(os.path.join(out_dir, "replica_predictions.csv.gz"), index=False)
         pd.DataFrame([row]).to_csv(os.path.join(out_dir, "replica_headline.csv"), index=False)
         print(f"  {name}: PEHE paper {row.get('pehe_paper_mean', float('nan')):.3f}  "
               f"(code-scale {agg['pehe_mean']:.3f}, {agg['classifier']}/{agg['learner']}, "
@@ -526,6 +547,8 @@ def main(argv=None):
                     help="the fold table whose fold -1 rows are the validation images")
     ap.add_argument("--n-validation", type=int, default=1291,
                     help="expected number of validation images (the run stops otherwise)")
+    ap.add_argument("--save-predictions", action="store_true",
+                    help="also write the per-image predictions (replica_predictions.csv.gz)")
     args = ap.parse_args(argv)
     score_reps(args.reps, args.data_dir, args.atlas_dir, args.out_root, modality=args.modality,
                scenario_name=args.scenario, deficits=args.deficits,
@@ -535,7 +558,8 @@ def main(argv=None):
                ensemble_only=args.ensemble_only, fold_table_csv=args.fold_table,
                panel=args.panel, only_panel=args.only_panel, dr=args.dr,
                dr_folds=args.dr_folds, dr_seed=args.dr_seed, score_on=args.score_on,
-               validation_table_csv=args.validation_table, n_validation=args.n_validation)
+               validation_table_csv=args.validation_table, n_validation=args.n_validation,
+               save_predictions=args.save_predictions)
 
 
 if __name__ == "__main__":
