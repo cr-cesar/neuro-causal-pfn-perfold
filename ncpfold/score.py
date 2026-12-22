@@ -56,6 +56,8 @@ from neurocausalpfn.prior import giles_replica as gr
 from .folds import (all_folds, file_md5, list_images, load_fold_table, load_groups,
                     modality_dirs, task_dir, validation_pseudo_folds)
 
+from .image_log import scoring_log, write_json  # noqa: E402
+
 SCORE_ON = ("test", "validation")
 
 
@@ -428,6 +430,10 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
             P.insert(0, "representation", name)
             P.to_csv(os.path.join(out_dir, "replica_predictions.csv.gz"), index=False)
         pd.DataFrame([row]).to_csv(os.path.join(out_dir, "replica_headline.csv"), index=False)
+        # which images this read used (César, 22 Dec 2026)
+        write_json(os.path.join(out_dir, "images_scored.json"),
+                   scoring_log(name, protocol, [os.path.basename(f) for f in files], folds,
+                               extra={"rep_dirs": list(unit_dirs), "task": task, "modality": modality}))
         print(f"  {name}: PEHE paper {row.get('pehe_paper_mean', float('nan')):.3f}  "
               f"(code-scale {agg['pehe_mean']:.3f}, {agg['classifier']}/{agg['learner']}, "
               f"{agg['n_deficits']} deficits) -> {out_dir}")
@@ -466,6 +472,10 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
             os.makedirs(out_dir, exist_ok=True)
             res.to_csv(os.path.join(out_dir, "replica_results.csv"), index=False)
             pd.DataFrame([row]).to_csv(os.path.join(out_dir, "replica_headline.csv"), index=False)
+            write_json(os.path.join(out_dir, "images_scored.json"),
+                       scoring_log(name, ref_protocol, ref_names,
+                                   ref_folds if ref_folds is not None else all_folds(len(files), 10),
+                                   extra={"task": task, "modality": modality}))
             print(f"  {name}: PEHE paper {row.get('pehe_paper_mean', float('nan')):.3f}")
             summaries.append(row)
     return summaries

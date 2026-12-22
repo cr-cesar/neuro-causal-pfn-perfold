@@ -33,6 +33,7 @@ from typing import Optional
 import numpy as np
 
 from .catalogue import PHASE1B_EIDS, find_run
+from .image_log import training_log, write_json
 from .encoders import primary_channel, train_and_encode
 from .folds import (N_FOLDS, file_md5, fold_source, list_images, load_fold_table,
                     load_groups, make_fold_dirs, modality_dirs, task_dir)
@@ -121,6 +122,14 @@ def run_fold(eid: str, run, label, seed: int, fold: int, data_dir: str, out_root
                         budget, task, channel, channel == primary,
                         group_mode if groups is not None else None, training=record,
                         fold_source=source, fold_table_md5=table_md5)
+    # which images this run used (César, 22 Dec 2026): beside every fold file
+    log = training_log(eid, spec.label, seed, fold, os.path.join(var_dir, f"fold{fold}"),
+                       fold_info.get("encoder_train_names", [names[i] for i in tr_idx]), names,
+                       [names[i] for i in tr_idx], [names[i] for i in te_idx],
+                       held_out=held_out, train_subset=record.get("train_subset"))
+    for channel in codes:
+        for target in ([folds_dir] if channel == primary else []) + [os.path.join(var_dir, CHANNEL_DIRS[channel])]:
+            write_json(os.path.join(target, f"images_fold{fold}.json"), dict(log, channel=channel))
     Zp = codes[primary]
     print(f"wrote {npz_path} [{primary}]  Ztr{Zp[tr_idx].shape} Zte{Zp[te_idx].shape}  "
           f"channels {sorted(codes)}  ({(time.time() - t0) / 3600:.2f} h)")

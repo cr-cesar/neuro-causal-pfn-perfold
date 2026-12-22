@@ -53,8 +53,10 @@ STUDY_EIDS: List[str] = [
 #   V2, V3, V3b, V4, V5, V5s3, V10, V11a, V11b: E1-bin plus one element
 #   (phase1b.train_addon), 32 epochs from the registry.
 # Amendment A5 applies to every id here by default (perfold.run_fold).
+#   O11: the base encoder's twin, E13a's recipe on the maps V6 trains on
+#   (same label file and selection as V6; César, 22 Dec 2026).
 PHASE1B_EIDS: List[str] = ["E13a", "V6", "V7", "V8", "V9", "V6b",
-                           "V2", "V3", "V3b", "V4", "V5", "V5s3", "V10", "V11a", "V11b"]
+                           "V2", "V3", "V3b", "V4", "V5", "V5s3", "V10", "V11a", "V11b", "O11"]
 EXCLUDED_EIDS = {"E0": "replica builtins", "E8": "needs clinical CSV",
                  "E5c": "needs clinical CSV", "E12": "Phase 2 (not an encoder)"}
 

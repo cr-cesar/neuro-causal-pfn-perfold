@@ -78,6 +78,7 @@ from neurocausalpfn.prior import clinical_baseline as cb
 from neurocausalpfn.prior import giles_replica as gr
 
 from .folds import file_md5, list_images, load_fold_table, load_groups, modality_dirs, task_dir
+from .image_log import scoring_log, write_json
 # validation_folds lives in score (shared with the primary scoring since 15 Dec);
 # re-exported here so earlier callers keep working
 from .score import SCORE_ON, cached_labels, fold_lookup, rep_meta, unit_folds, validation_folds  # noqa: F401
@@ -249,6 +250,13 @@ def run(rep_dir: str, data_dir: str, atlas_dir: str, clinical_path: str, out_roo
     res.to_csv(os.path.join(out_dir, "clinical_results.csv"), index=False)
     tri.to_csv(os.path.join(out_dir, "clinical_trials.csv"), index=False)
     paired.to_csv(os.path.join(out_dir, "clinical_paired.csv"), index=False)
+    # which images this read used (César, 22 Dec 2026); "kept" = the images
+    # with every required clinical variable (the keep rule)
+    write_json(os.path.join(out_dir, "images_scored.json"),
+               scoring_log(f"{meta['eid']}|{meta['label']}|seed{meta['seed']}|{protocol}", protocol,
+                           names, folds, keep=cb.keep_mask(clinical, require),
+                           extra={"rep_dir": rep_dir, "require": list(require), "drop": list(drop),
+                                  "learner": learner, "splits": list(modalities)}))
     print(f"  {len(tri)} trials -> {out_dir}")
     return res, tri, paired
 

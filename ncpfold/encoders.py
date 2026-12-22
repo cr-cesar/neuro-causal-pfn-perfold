@@ -77,7 +77,7 @@ CHAIN_VAE_EPOCHS = 200
 # Phase 1b (F6) options and the run kinds that use them
 OPTION_KINDS = {"input": ("mae", "dscm", "contrastive"),
                 "pooling": ("mae",), "latent_projection": ("mae",),
-                "label_csv": ("predict", "yaware", "addon"), "rebuild_weight": ("yaware",),
+                "label_csv": ("predict", "yaware", "addon", "fusion_vae"), "rebuild_weight": ("yaware",),
                 "term_weight": ("addon",), "atlas_dir": ("addon",), "v11_groups": ("addon",)}
 PHASE1B_KINDS = ("predict", "yaware", "mae_pca", "addon")
 INPUTS = ("lesion", "disconnectome", "both")
@@ -307,9 +307,61 @@ def _run_vae_best(cfg: Dict, rep: str, device):
     return model.to(device).eval()
 
 
+def train_subset_dirs(spec, fold_dirs: Dict[str, str], out_dir: str, options: Optional[Dict],
+                      record: Optional[Dict]) -> Dict[str, str]:
+    """O11 (the base encoder's twin): the fold's training folders cut to the
+    maps the run named in ``train_subset["labels_of"]`` (V6) trains on,
+    chosen by that run's own function (``train_predict._labelled_dataset``:
+    the maps of its training folder with every one of its label columns in
+    the label file), as symlinks under ``out_dir/train_subset``. Every other
+    run: the fold's folders unchanged; a label file given to one of them is
+    refused (it would not be read)."""
+    subset = spec.meta.get("train_subset")
+    label_csv = (options or {}).get("label_csv")
+    if not subset:
+        if label_csv:
+            raise ValueError(f"{spec.label}: --label-csv is read only by the runs that train on labels "
+                             "(and by O11, to pick V6's maps); this run would ignore it")
+        return fold_dirs
+    from neurocausalpfn.experiments.registry import get_experiment
+    from neurocausalpfn.phase1b.data import map_names
+    from neurocausalpfn.phase1b.train_predict import _labelled_dataset
+
+    from .folds import _relink, file_md5
+
+    of = subset["labels_of"]
+    cols = list(get_experiment(of).params["label_columns"])
+    root = fold_dirs["disconnectomes"]
+    ids, _raw, counts = _labelled_dataset({"label_columns": cols, "label_csv": label_csv,
+                                           "data": {"disconnectome_root": root}})
+    keep = map_names(root, ids)
+    dirs = {}
+    for kind, src in fold_dirs.items():
+        by_name = {n: os.path.realpath(os.path.join(src, n)) for n in os.listdir(src)}
+        missing = [n for n in keep if n not in by_name]
+        if missing:
+            raise FileNotFoundError(f"{len(missing)} of {of}'s maps are missing from {src}")
+        dst = os.path.join(out_dir, "train_subset", kind)
+        _relink(dst, by_name, keep)
+        dirs[kind] = dst
+    if record is not None:
+        import hashlib
+
+        record["train_subset"] = {
+            "labels_of": of, "label_columns": cols, "label_file_md5": file_md5(label_csv),
+            "n_fold_training_maps": counts["n_maps"], "n_kept": len(keep),
+            "kept_sha1": hashlib.sha1("\n".join(sorted(keep)).encode()).hexdigest(),
+            "rule": f"the maps {of} trains on: its training folder's maps with every one of "
+                    f"{cols} in the label file (train_predict._labelled_dataset)"}
+    print(f"{spec.label}: trains on {len(keep)} of {counts['n_maps']} maps, those {of} trains on "
+          f"({'+'.join(cols)} in the label file)", flush=True)
+    return dirs
+
+
 def _fusion_vae(spec, seed, fold_dirs, full_dirs, canonical, out_dir, budget, overrides, device,
                 options=None, record=None):
     meta = spec.meta
+    fold_dirs = train_subset_dirs(spec, fold_dirs, out_dir, options, record)
     fusion = meta.get("fusion_mode", "both")
     reps: List = []
     if fusion in ("both", "lesion"):
