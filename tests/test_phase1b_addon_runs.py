@@ -192,3 +192,22 @@ def test_v11_groups_option_is_for_v11_only(tiny_data, tmp_path):
                          out_root=str(tmp_path / "o"), n_folds=3, overrides=SMOKE_OVERRIDES,
                          device="cpu", fold_table_csv=table_csv,
                          options={"v11_groups": str(tmp_path / "g.json")})
+
+
+def test_v11_default_groups_file_is_the_joint_draw(tiny_data, tmp_path):
+    """Without --v11-groups, V11a reads the registry's groups file, which the
+    main package now ships (the joint draw of 22 Dec 2026), and records it."""
+    from neurocausalpfn.experiments.registry import V11_GROUPS_FILE
+    from neurocausalpfn.phase1b import v11_groups as vg
+
+    path = vg.resolve_groups_file(V11_GROUPS_FILE)
+    g = vg.load_groups(path)
+    assert g["draw"] == "joint" and g["groups"]["A"]["receptor"] == g["groups"]["A"]["genetics"]
+    _, table_csv, _, k = _setup(tiny_data, tmp_path)
+    npz = perfold.run_fold("V11a", None, None, seed=0, fold=k, data_dir=tiny_data,
+                           out_root=str(tmp_path / "o"), n_folds=3, overrides=SMOKE_OVERRIDES,
+                           device="cpu", fold_table_csv=table_csv,
+                           options={"atlas_dir": _atlas(str(tmp_path / "atlas"))})
+    labels = json.load(open(os.path.join(os.path.dirname(npz), "meta.json")))["training"]["element"]["labels"]
+    assert labels["groups"]["md5"] == vg.md5_file(path)
+    assert labels["groups"]["train_networks"] == g["train_networks"]["V11a"]
