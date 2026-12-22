@@ -51,8 +51,21 @@ the evaluation side, those kept, those kept with age or sex missing, and the
 mean kept training count per fold. Each site pair adds up to the overall
 column, which the run checks.
 
+Learners (César, 19 Dec 2026, recorded as an amendment before the clinical
+baseline's next read). ``--learner one`` (S-learner, primary, the default),
+``two`` (T-learner) and ``dr`` (the secondary DR-learner, as the encoders are
+scored with ``ncpfold.score --dr``: TabPFN's classifier as outcome models,
+cross-fitted over ``--dr-folds`` folds seeded with ``--dr-seed`` inside the
+kept training side, propensity 0.5 known, TabPFN's regressor as final stage).
+One learner per run. The S-learner keeps the output folder above; the
+T- and DR-learners write beside it, in ``<protocol>-learner-two`` and
+``<protocol>-learner-dr``, so no run overwrites another. Every table carries
+a ``learner`` column.
+
 Cost: 3 estimator fits per trial and fold (960 for 32 trials x 10 folds), on
-one representation only.
+one representation only; the T-learner doubles the classifier fits, and the
+DR-learner makes 2 x ``--dr-folds`` classifier fits and one regressor fit
+per fit (11 at 5 folds).
 """
 from __future__ import annotations
 
@@ -129,12 +142,15 @@ def run(rep_dir: str, data_dir: str, atlas_dir: str, clinical_path: str, out_roo
         classifier: str = "tabpfn", learner: str = "one", register: bool = True,
         require: Optional[Sequence[str]] = None, drop: Optional[Sequence[str]] = None,
         allow_missing: Optional[bool] = None, score_on: str = "test",
-        validation_table_csv: Optional[str] = None, n_validation: int = 1291):
+        validation_table_csv: Optional[str] = None, n_validation: int = 1291,
+        dr_folds: int = 5, dr_seed: int = 0):
     """``score_on``: 'test' (the primary scoring's test folds) or 'validation'
     (the validation images of ``validation_table_csv``; see the module
     docstring). ``require`` / ``drop`` None: the rule is chosen from the counts alone
     (``cb.choose_rule``): NIHSS only when the estimator takes missing values,
-    otherwise César's 5 % / 20 % fallback."""
+    otherwise César's 5 % / 20 % fallback. ``learner``: 'one' (S-learner,
+    primary), 'two' (T-learner) or 'dr' (DR-learner, cross-fitted over
+    ``dr_folds`` folds seeded with ``dr_seed``)."""
     import pandas as pd
 
     if groups_csv and fold_table_csv:
@@ -147,9 +163,19 @@ def run(rep_dir: str, data_dir: str, atlas_dir: str, clinical_path: str, out_roo
         sys.exit("--test-singles applies to the test folds; drop it with --score-on validation")
     if clinical_source not in cb.CLINICAL_SOURCES:
         sys.exit(f"unknown clinical source {clinical_source!r}; choose from {sorted(cb.CLINICAL_SOURCES)}")
-    if register and classifier not in gr.BUILTIN_CLASSIFIERS and classifier not in gr.CLASSIFIERS:
+    learners = getattr(cb, "LEARNERS", ("one", "two"))
+    if learner not in learners:
+        sys.exit(f"--learner {learner!r} is not offered by the installed neurocausalpfn "
+                 f"(it offers {learners}); the DR-learner needs its 19 Dec clinical baseline")
+    dr = learner == "dr"
+    need_reg = dr and classifier not in gr.REGRESSORS
+    if register and classifier not in gr.BUILTIN_CLASSIFIERS and (
+            classifier not in gr.CLASSIFIERS or need_reg):
         from neurocausalpfn.pfn.panel import register_panel
-        register_panel([classifier], warm_up=True)
+        register_panel([classifier], warm_up=True, regressors=dr)
+    if dr and classifier not in gr.REGRESSORS:
+        sys.exit(f"--learner dr needs a regressor for {classifier!r} (its final stage): "
+                 "use --classifier tabpfn")
 
     meta = rep_meta(rep_dir)
     task = meta.get("task", "disconnectome")
@@ -195,7 +221,8 @@ def run(rep_dir: str, data_dir: str, atlas_dir: str, clinical_path: str, out_roo
               f"({modality}, {scenario_name}, {protocol}) ...", flush=True)
         res = cb.evaluate_clinical_baseline(lookup, clinical, labels, pairs, scenario, folds,
                                             deficits=deficits, classifier=classifier, learner=learner,
-                                            require=require, drop=drop, allow_missing=allow_missing)
+                                            require=require, drop=drop, allow_missing=allow_missing,
+                                            **({"dr_folds": dr_folds, "dr_seed": dr_seed} if dr else {}))
         res.insert(0, "split", modality)
         results.append(res)
         tri_m = cb.per_trial(res, modality)
@@ -209,12 +236,15 @@ def run(rep_dir: str, data_dir: str, atlas_dir: str, clinical_path: str, out_roo
     for df in (res, tri):
         df.insert(0, "representation", f"{meta['eid']}|{meta['label']}|seed{meta['seed']}|{protocol}")
         df.insert(1, "analysis", "secondary: clinical baseline")
+    if "learner" not in tri.columns:
+        tri.insert(2, "learner", learner)
     paired = cb.paired_comparisons(tri)
     paired.insert(0, "analysis", "secondary: clinical baseline")
+    paired.insert(1, "learner", learner)
 
     out_dir = os.path.join(out_root, "secondary", "clinical_baseline", str(meta["eid"]),
                            str(meta["label"]).replace("/", "_"), f"seed{meta['seed']}",
-                           protocol)
+                           protocol if learner == "one" else f"{protocol}-learner-{learner}")
     os.makedirs(out_dir, exist_ok=True)
     res.to_csv(os.path.join(out_dir, "clinical_results.csv"), index=False)
     tri.to_csv(os.path.join(out_dir, "clinical_trials.csv"), index=False)
@@ -249,8 +279,11 @@ def main(argv=None):
                     help="expected number of validation images (the run stops otherwise)")
     ap.add_argument("--classifier", default="tabpfn",
                     help="the primary scoring's fixed estimator (default tabpfn)")
-    ap.add_argument("--learner", default="one", choices=["one", "two"],
-                    help="one = S-learner (primary), two = T-learner")
+    ap.add_argument("--learner", default="one", choices=["one", "two", "dr"],
+                    help="one = S-learner (primary), two = T-learner, dr = DR-learner "
+                         "(secondary; needs --classifier tabpfn for its regressor)")
+    ap.add_argument("--dr-folds", type=int, default=5, help="cross-fitting folds of the DR-learner")
+    ap.add_argument("--dr-seed", type=int, default=0, help="seed of the DR-learner's folds")
     ap.add_argument("--require", nargs="+", default=None, choices=list(cb.CLINICAL_COLUMNS),
                     help="variables a patient must have (must include nihss); default: chosen "
                          "from the counts (nihss only with TabPFN-3.5)")
@@ -264,7 +297,7 @@ def main(argv=None):
         fold_table_csv=args.fold_table, test_singles=args.test_singles,
         classifier=args.classifier, learner=args.learner, require=args.require, drop=args.drop,
         score_on=args.score_on, validation_table_csv=args.validation_table,
-        n_validation=args.n_validation)
+        n_validation=args.n_validation, dr_folds=args.dr_folds, dr_seed=args.dr_seed)
 
 
 if __name__ == "__main__":
