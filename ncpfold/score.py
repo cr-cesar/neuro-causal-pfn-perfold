@@ -27,6 +27,17 @@ acquisitions of a multi-image patient train every fold's encoder, so that
 patient's tested image is not independent of its encoder; single-image
 patients are, whatever the mode. Protocol and output folder get a
 ``-singles`` suffix.
+
+``--score-on validation --validation-table <fold_table.csv>`` (15 Dec 2026)
+scores the validation images instead of the test folds, as the clinical
+baseline does since 13 Dec: in fold k the evaluation side is validation
+pseudo-fold k (the images amendment A5 kept out of fold k's encoder), the
+training side is fold k's stored training side without them, and fold k's
+test images are on neither side. The run stops unless the folder carries a
+matching A5 record and the table gives ``--n-validation`` images (1,291).
+Protocol and output folder get a ``-validation`` suffix, so the test read's
+files are never overwritten. ``--panel tabpfn --dr`` works the same way on
+either set.
 """
 from __future__ import annotations
 
@@ -43,7 +54,9 @@ import numpy as np
 from neurocausalpfn.prior import giles_replica as gr
 
 from .folds import (all_folds, file_md5, list_images, load_fold_table, load_groups,
-                    modality_dirs, task_dir)
+                    modality_dirs, task_dir, validation_pseudo_folds)
+
+SCORE_ON = ("test", "validation")
 
 
 def fold_lookup(rep_dir: str, n: int):
@@ -197,6 +210,67 @@ def unit_folds(meta: Dict, rep_dir: str, files: Sequence[str], groups, fold_tabl
     return folds, protocol
 
 
+def validation_folds(rep_dir: str, names: Sequence[str], validation_table, n_validation: int,
+                     meta: dict):
+    """Folds and latent lookup for scoring on the validation images.
+
+    Fold k: evaluation side = validation pseudo-fold k, training side = the
+    stored fold k's training side without pseudo-fold k; fold k's test images
+    are on neither side. Every latent comes from the stored ``Ztr`` of fold k,
+    computed by an encoder that, under amendment A5, never trained on
+    pseudo-fold k. Stops if the validation count is not ``n_validation``, if
+    a pseudo-fold is not inside its fold's training side, or if the folder's
+    A5 record (``meta.json``: ``training.held_out``) is absent or does not
+    match the pseudo-fold computed now."""
+    n = len(names)
+    n_folds = int(meta.get("n_folds", 10))
+    pf = validation_pseudo_folds(names, n_folds, validation_table=validation_table)
+    if int((pf >= 0).sum()) != n_validation:
+        sys.exit(f"the validation table gives {int((pf >= 0).sum())} validation images, "
+                 f"expected {n_validation}: wrong table?")
+    held = (meta.get("training") or {}).get("held_out")
+    if not held:
+        sys.exit(f"{rep_dir} carries no amendment A5 record: its encoder may have trained on the "
+                 "validation images, which cannot then be scored")
+    stored = {}
+    for path in sorted(glob.glob(os.path.join(glob.escape(rep_dir), "fold*.npz"))):
+        with np.load(path, allow_pickle=False) as z:
+            tr, te = z["tr_idx"].copy(), z["te_idx"].copy()
+            k = int(z["fold"]) if "fold" in z.files else int(os.path.basename(path)[4:-4])
+            if len(tr) + len(te) != n:
+                sys.exit(f"{path}: covers {len(tr) + len(te)} images, expected {n}")
+            stored[k] = (tr, z["Ztr"].copy())
+    if sorted(stored) != list(range(n_folds)):
+        sys.exit(f"{rep_dir}: folds {sorted(stored)} stored, expected 0..{n_folds - 1}")
+    k_rec = int(held["fold"])
+    rec_idx = np.flatnonzero(pf == k_rec)
+    rec_sha = hashlib.sha1("\n".join(sorted(names[i] for i in rec_idx)).encode()).hexdigest()
+    if int(held["n"]) != len(rec_idx) or held.get("files_sha1") != rec_sha:
+        sys.exit(f"{rep_dir}: the A5 record of fold {k_rec} ({held['n']} images) does not match "
+                 f"validation pseudo-fold {k_rec} of this table ({len(rec_idx)} images)")
+    folds, by_first = [], {}
+    for k in range(n_folds):
+        tr, Ztr = stored[k]
+        te_k = np.flatnonzero(pf == k)
+        if not len(te_k):
+            sys.exit(f"validation pseudo-fold {k} is empty")
+        if not np.isin(te_k, tr).all():
+            sys.exit(f"{rep_dir}: validation pseudo-fold {k} is not inside fold {k}'s training side")
+        tr_k = tr[~np.isin(tr, te_k)]
+        folds.append((tr_k, te_k))
+        by_first[int(te_k[0])] = (tr_k, te_k, {int(i): p for p, i in enumerate(tr)}, Ztr)
+
+    def _lookup(tr_idx, te_idx):
+        hit = by_first.get(int(te_idx[0]))
+        if hit is None or not (np.array_equal(hit[0], tr_idx) and np.array_equal(hit[1], te_idx)):
+            sys.exit(f"{rep_dir}: requested split is not a validation fold")
+        pos, Ztr = hit[2], hit[3]
+        return Ztr[[pos[int(i)] for i in tr_idx]], Ztr[[pos[int(i)] for i in te_idx]]
+
+    _lookup.n_folds = n_folds
+    return folds, _lookup
+
+
 def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str,
                modality: str = "receptor", scenario_name: str = "ideal",
                deficits=None, with_volume: bool = False, with_nmf: bool = False,
@@ -205,8 +279,17 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
                ensemble: bool = False, ensemble_only: bool = False,
                fold_table_csv: Optional[str] = None, panel: Sequence[str] = (),
                only_panel: bool = False, dr: bool = False, dr_folds: int = 5,
-               dr_seed: int = 0) -> List[Dict]:
-    """``estimators``: extra in-context estimators registered in the main
+               dr_seed: int = 0, score_on: str = "test",
+               validation_table_csv: Optional[str] = None,
+               n_validation: int = 1291, save_predictions: bool = False) -> List[Dict]:
+    """``save_predictions``: also write ``replica_predictions.csv.gz`` beside
+    ``replica_results.csv``: one row per scored image, deficit, fold,
+    classifier and learner (``giles_replica.evaluate_representation``'s
+    ``collect_preds``), so that the scoring can be recomputed on a subset of
+    the scored images, paired with the full set, without refitting
+    (``ncpfold.subset_pehe``). The results table is unchanged.
+
+    ``estimators``: extra in-context estimators registered in the main
     package's replica (``causalpfn`` = the off-the-shelf CausalPFN with fixed
     weights, the design's Tier-4 evaluator); they are scored next to the
     logistic regression and extra trees on the same folds.
@@ -221,8 +304,25 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
     (TabPFN: its classifier's probabilities as outcome models, its regressor
     as final stage), cross-fitted over ``dr_folds`` folds seeded with ``dr_seed``,
     in the same results table and on the same trials as the S-learner. It never
-    enters the headline selection. Randomised scenarios only."""
+    enters the headline selection. Randomised scenarios only.
+
+    ``score_on``: 'test' (default: the stored test folds, the decisive read)
+    or 'validation': the validation images of ``validation_table_csv`` (its
+    fold -1 rows, ``n_validation`` of them), with the folds and latents of
+    ``validation_folds``, the same ones the clinical baseline scores on. The
+    test folds are then used on neither side. Results go to
+    ``<channel>-validation`` beside the test read's folder, and the protocol
+    tag ends in ``-validation``. Single folders only: no seed ensemble, no
+    volume or NMF reference, no ``test_singles``."""
     import pandas as pd
+
+    if save_predictions:
+        import inspect
+        params = inspect.signature(gr.evaluate_representation).parameters
+        if "collect_preds" not in params and not any(
+                q.kind is inspect.Parameter.VAR_KEYWORD for q in params.values()):
+            sys.exit("--save-predictions needs the core package with "
+                     "evaluate_representation(collect_preds=...): update neuro-causal-pfn")
 
     classifiers = ["logistic_regression", "extra_trees"]
     for name in estimators:
@@ -250,6 +350,19 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
 
     if groups_csv and fold_table_csv:
         sys.exit("--groups and --fold-table are exclusive: the table already fixes the folds")
+    if score_on not in SCORE_ON:
+        sys.exit(f"--score-on must be one of {SCORE_ON}")
+    on_validation = score_on == "validation"
+    if on_validation:
+        if not validation_table_csv:
+            sys.exit("--score-on validation needs --validation-table")
+        if test_singles:
+            sys.exit("--test-singles applies to the test folds; drop it with --score-on validation")
+        if ensemble or ensemble_only:
+            sys.exit("--score-on validation scores single folders; drop --ensemble")
+        if with_volume or with_nmf:
+            sys.exit("--with-volume / --with-nmf score the test folds; drop them with --score-on validation")
+    validation_table = load_fold_table(validation_table_csv) if on_validation else None
     groups = load_groups(groups_csv)
     fold_table = load_fold_table(fold_table_csv)
     table_md5 = file_md5(fold_table_csv) if fold_table_csv else None
@@ -280,13 +393,23 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
             sys.exit(f"{rep_dir}: {lookup.n_folds} folds stored, meta says {n_folds}")
         folds, protocol = unit_folds(meta, rep_dir, files, groups, fold_table, table_md5,
                                      test_singles, group_of)
+        if on_validation:
+            # the fold source was checked above; the folds and latents scored
+            # are the validation pseudo-folds (test folds on neither side)
+            folds, lookup = validation_folds(rep_dir, [os.path.basename(f) for f in files],
+                                             validation_table, n_validation, meta)
+            protocol += "-validation"
+            print(f"scored on the validation images: {sum(len(te) for _, te in folds)} over "
+                  f"{len(folds)} pseudo-folds; the test folds are used on neither side", flush=True)
         channel = meta.get("channel", "primary")
         name = f"{meta['eid']}|{meta['label']}|seed{meta['seed']}|{meta.get('budget', 'chain')}|{channel}|{protocol}"
         print(f"scoring {name} ({task} task, {modality}, {scenario_name}) ...", flush=True)
+        preds = [] if save_predictions else None
+        extra = {"collect_preds": preds} if save_predictions else {}
         res = gr.evaluate_representation(lookup, labels, pairs, scenario,
                                          n_folds=n_folds, deficits=deficits, folds=folds,
                                          classifiers=classifiers, learners=learners,
-                                         dr_folds=dr_folds, dr_seed=dr_seed)
+                                         dr_folds=dr_folds, dr_seed=dr_seed, **extra)
         res.insert(0, "representation", name)
         agg = gr.headline_row(res)
         row = {"representation": name, "eid": meta["eid"], "label": meta["label"],
@@ -296,9 +419,14 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
 
         out_dir = os.path.join(out_root, "replica", meta["eid"],
                                str(meta["label"]).replace("/", "_"), f"seed{meta['seed']}",
-                               channel + ("-singles" if test_singles else ""))
+                               channel + ("-singles" if test_singles else "")
+                               + ("-validation" if on_validation else ""))
         os.makedirs(out_dir, exist_ok=True)
         res.to_csv(os.path.join(out_dir, "replica_results.csv"), index=False)
+        if save_predictions:
+            P = pd.DataFrame(preds)
+            P.insert(0, "representation", name)
+            P.to_csv(os.path.join(out_dir, "replica_predictions.csv.gz"), index=False)
         pd.DataFrame([row]).to_csv(os.path.join(out_dir, "replica_headline.csv"), index=False)
         print(f"  {name}: PEHE paper {row.get('pehe_paper_mean', float('nan')):.3f}  "
               f"(code-scale {agg['pehe_mean']:.3f}, {agg['classifier']}/{agg['learner']}, "
@@ -412,6 +540,15 @@ def main(argv=None):
                     help="evaluate only patients with a single image (the paper's evaluation "
                          "set); training sides and stored folds unchanged, so no image of a "
                          "tested patient was ever in its fold's encoder")
+    ap.add_argument("--score-on", default="test", choices=list(SCORE_ON),
+                    help="test: the stored test folds (the decisive read); validation: the "
+                         "validation images of --validation-table, test folds untouched")
+    ap.add_argument("--validation-table", default=None,
+                    help="the fold table whose fold -1 rows are the validation images")
+    ap.add_argument("--n-validation", type=int, default=1291,
+                    help="expected number of validation images (the run stops otherwise)")
+    ap.add_argument("--save-predictions", action="store_true",
+                    help="also write the per-image predictions (replica_predictions.csv.gz)")
     args = ap.parse_args(argv)
     score_reps(args.reps, args.data_dir, args.atlas_dir, args.out_root, modality=args.modality,
                scenario_name=args.scenario, deficits=args.deficits,
@@ -420,7 +557,9 @@ def main(argv=None):
                only_estimators=args.only_estimators, ensemble=args.ensemble,
                ensemble_only=args.ensemble_only, fold_table_csv=args.fold_table,
                panel=args.panel, only_panel=args.only_panel, dr=args.dr,
-               dr_folds=args.dr_folds, dr_seed=args.dr_seed)
+               dr_folds=args.dr_folds, dr_seed=args.dr_seed, score_on=args.score_on,
+               validation_table_csv=args.validation_table, n_validation=args.n_validation,
+               save_predictions=args.save_predictions)
 
 
 if __name__ == "__main__":
