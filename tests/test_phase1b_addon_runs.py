@@ -153,3 +153,61 @@ def test_open_settings_stop_the_run(tiny_data, tmp_path, monkeypatch):
                          out_root=str(tmp_path / "o"), n_folds=3, overrides=SMOKE_OVERRIDES,
                          device="cpu", fold_table_csv=table_csv,
                          options={"atlas_dir": _atlas(str(tmp_path / "atlas"))})
+
+
+def test_v11_reads_the_drawn_groups(tiny_data, tmp_path):
+    """V11a/V11b as registered (no test values): they refuse until the groups
+    are drawn, then train on the drawn group and record the groups file."""
+    from neurocausalpfn.phase1b import v11_groups as vg
+    from neurocausalpfn.phase1b.addons import OpenChoiceError
+
+    _, table_csv, _, k = _setup(tiny_data, tmp_path)
+    atlas = _atlas(str(tmp_path / "atlas"))
+    groups_file = str(tmp_path / "v11_groups.json")
+    opts = {"atlas_dir": atlas, "v11_groups": groups_file}
+    with pytest.raises(OpenChoiceError):
+        perfold.run_fold("V11a", None, None, seed=0, fold=k, data_dir=tiny_data,
+                         out_root=str(tmp_path / "o0"), n_folds=3, overrides=SMOKE_OVERRIDES,
+                         device="cpu", fold_table_csv=table_csv, options=opts)
+    table = str(tmp_path / "table.csv")
+    md5 = vg.write_overlap_table(atlas, table)
+    g = vg.draw_groups(table, md5)
+    vg.write_groups(g, groups_file)
+    out = str(tmp_path / "o1")
+    npz = perfold.run_fold("V11b", None, None, seed=0, fold=k, data_dir=tiny_data, out_root=out,
+                           n_folds=3, overrides=SMOKE_OVERRIDES, device="cpu",
+                           fold_table_csv=table_csv, options=opts)
+    meta = json.load(open(os.path.join(os.path.dirname(npz), "meta.json")))
+    labels = meta["training"]["element"]["labels"]
+    assert labels["groups"]["md5"] == vg.md5_file(groups_file)
+    assert labels["groups"]["train_networks"] == g["train_networks"]["V11b"]
+    assert {(h.split(":")[0], int(h.split(":")[1])) for h in labels["halves"]} == \
+        {(s, n) for s in vg.SPLITS for n in g["train_networks"]["V11b"][s]}
+
+
+def test_v11_groups_option_is_for_v11_only(tiny_data, tmp_path):
+    _, table_csv, _, k = _setup(tiny_data, tmp_path)
+    with pytest.raises(ValueError, match="V11a/V11b only"):
+        perfold.run_fold("V2", None, None, seed=0, fold=k, data_dir=tiny_data,
+                         out_root=str(tmp_path / "o"), n_folds=3, overrides=SMOKE_OVERRIDES,
+                         device="cpu", fold_table_csv=table_csv,
+                         options={"v11_groups": str(tmp_path / "g.json")})
+
+
+def test_v11_default_groups_file_is_the_joint_draw(tiny_data, tmp_path):
+    """Without --v11-groups, V11a reads the registry's groups file, which the
+    main package now ships (the joint draw of 22 Dec 2026), and records it."""
+    from neurocausalpfn.experiments.registry import V11_GROUPS_FILE
+    from neurocausalpfn.phase1b import v11_groups as vg
+
+    path = vg.resolve_groups_file(V11_GROUPS_FILE)
+    g = vg.load_groups(path)
+    assert g["draw"] == "joint" and g["groups"]["A"]["receptor"] == g["groups"]["A"]["genetics"]
+    _, table_csv, _, k = _setup(tiny_data, tmp_path)
+    npz = perfold.run_fold("V11a", None, None, seed=0, fold=k, data_dir=tiny_data,
+                           out_root=str(tmp_path / "o"), n_folds=3, overrides=SMOKE_OVERRIDES,
+                           device="cpu", fold_table_csv=table_csv,
+                           options={"atlas_dir": _atlas(str(tmp_path / "atlas"))})
+    labels = json.load(open(os.path.join(os.path.dirname(npz), "meta.json")))["training"]["element"]["labels"]
+    assert labels["groups"]["md5"] == vg.md5_file(path)
+    assert labels["groups"]["train_networks"] == g["train_networks"]["V11a"]
