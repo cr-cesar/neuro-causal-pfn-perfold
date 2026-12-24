@@ -38,6 +38,12 @@ matching A5 record and the table gives ``--n-validation`` images (1,291).
 Protocol and output folder get a ``-validation`` suffix, so the test read's
 files are never overwritten. ``--panel tabpfn --dr`` works the same way on
 either set.
+
+``--site-age <label file>`` (24 Dec 2026) appends V10's u (site one-hot and
+standardised age, fitted on each split's training side) to every latent before
+the classifiers: the base encoder scored with site and age, the fair
+comparison for the identifiable VAE. Folder and protocol get a ``+siteage``
+tag. See ``ncpfold.site_age``.
 """
 from __future__ import annotations
 
@@ -57,6 +63,7 @@ from .folds import (all_folds, file_md5, list_images, load_fold_table, load_grou
                     modality_dirs, task_dir, validation_pseudo_folds)
 
 from .image_log import scoring_log, write_json  # noqa: E402
+from .site_age import SITE_AGE_TAG, load_site_age, with_site_age  # noqa: E402
 
 SCORE_ON = ("test", "validation")
 
@@ -283,7 +290,8 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
                only_panel: bool = False, dr: bool = False, dr_folds: int = 5,
                dr_seed: int = 0, score_on: str = "test",
                validation_table_csv: Optional[str] = None,
-               n_validation: int = 1291, save_predictions: bool = False) -> List[Dict]:
+               n_validation: int = 1291, save_predictions: bool = False,
+               site_age_csv: Optional[str] = None) -> List[Dict]:
     """``save_predictions``: also write ``replica_predictions.csv.gz`` beside
     ``replica_results.csv``: one row per scored image, deficit, fold,
     classifier and learner (``giles_replica.evaluate_representation``'s
@@ -315,7 +323,12 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
     test folds are then used on neither side. Results go to
     ``<channel>-validation`` beside the test read's folder, and the protocol
     tag ends in ``-validation``. Single folders only: no seed ensemble, no
-    volume or NMF reference, no ``test_singles``."""
+    volume or NMF reference, no ``test_singles``.
+
+    ``site_age_csv``: V10's label file (id, site, age). Every latent then
+    carries u, V10's site one-hot and standardised age, fitted on each split's
+    training side (``ncpfold.site_age``); folder and protocol get ``+siteage``.
+    No volume or NMF reference with it."""
     import pandas as pd
 
     if save_predictions:
@@ -364,6 +377,10 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
             sys.exit("--score-on validation scores single folders; drop --ensemble")
         if with_volume or with_nmf:
             sys.exit("--with-volume / --with-nmf score the test folds; drop them with --score-on validation")
+    if site_age_csv and (with_volume or with_nmf):
+        sys.exit("--site-age adds site and age to the representations; drop --with-volume / --with-nmf")
+    feat = SITE_AGE_TAG if site_age_csv else ""
+    site_age_by_task: Dict[str, tuple] = {}
     validation_table = load_fold_table(validation_table_csv) if on_validation else None
     groups = load_groups(groups_csv)
     fold_table = load_fold_table(fold_table_csv)
@@ -388,6 +405,8 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
             labels_by_task[task] = cached_labels(files_by_task[task], pairs, images_dir,
                                                  modality, os.path.join(out_root, "labels"))
         files, labels = files_by_task[task], labels_by_task[task]
+        if site_age_csv and task not in site_age_by_task:
+            site_age_by_task[task] = load_site_age(site_age_csv, files)
         n_folds = int(meta.get("n_folds", 10))
         lookup = fold_lookup(rep_dir, len(files)) if len(unit_dirs) == 1 else \
             ensemble_lookup([fold_lookup(d, len(files)) for d in unit_dirs])
@@ -403,6 +422,13 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
             protocol += "-validation"
             print(f"scored on the validation images: {sum(len(te) for _, te in folds)} over "
                   f"{len(folds)} pseudo-folds; the test folds are used on neither side", flush=True)
+        sa_info = {}
+        if site_age_csv:
+            site, age, sa_info = site_age_by_task[task]
+            lookup = with_site_age(lookup, site, age)
+            protocol += feat
+            print(f"site and age added to every latent ({len(sa_info['site_codes'])} site codes "
+                  f"+ standardised age, fitted on each training side)", flush=True)
         channel = meta.get("channel", "primary")
         name = f"{meta['eid']}|{meta['label']}|seed{meta['seed']}|{meta.get('budget', 'chain')}|{channel}|{protocol}"
         print(f"scoring {name} ({task} task, {modality}, {scenario_name}) ...", flush=True)
@@ -418,10 +444,13 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
                "seed": int(meta["seed"]), "budget": meta.get("budget", "chain"),
                "channel": channel, "protocol": protocol, "task": task, "modality": modality,
                **agg, **scenario}
+        if sa_info:
+            row["extra_features"] = "site,age"
+            row["site_age_sha256"] = sa_info["site_age_sha256"]
 
         out_dir = os.path.join(out_root, "replica", meta["eid"],
                                str(meta["label"]).replace("/", "_"), f"seed{meta['seed']}",
-                               channel + ("-singles" if test_singles else "")
+                               channel + feat + ("-singles" if test_singles else "")
                                + ("-validation" if on_validation else ""))
         os.makedirs(out_dir, exist_ok=True)
         res.to_csv(os.path.join(out_dir, "replica_results.csv"), index=False)
@@ -433,7 +462,10 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
         # which images this read used (César, 22 Dec 2026)
         write_json(os.path.join(out_dir, "images_scored.json"),
                    scoring_log(name, protocol, [os.path.basename(f) for f in files], folds,
-                               extra={"rep_dirs": list(unit_dirs), "task": task, "modality": modality}))
+                               extra={"rep_dirs": list(unit_dirs), "task": task, "modality": modality,
+                                      **({"extra_features": ["site", "age"],
+                                          "site_age_sha256": sa_info["site_age_sha256"],
+                                          "site_codes": sa_info["site_codes"]} if sa_info else {})}))
         print(f"  {name}: PEHE paper {row.get('pehe_paper_mean', float('nan')):.3f}  "
               f"(code-scale {agg['pehe_mean']:.3f}, {agg['classifier']}/{agg['learner']}, "
               f"{agg['n_deficits']} deficits) -> {out_dir}")
@@ -559,6 +591,9 @@ def main(argv=None):
                     help="expected number of validation images (the run stops otherwise)")
     ap.add_argument("--save-predictions", action="store_true",
                     help="also write the per-image predictions (replica_predictions.csv.gz)")
+    ap.add_argument("--site-age", default=None,
+                    help="V10's label file (id,site,age): add V10's u (site one-hot, standardised "
+                         "age, fitted on each training side) to every latent; folder tag +siteage")
     args = ap.parse_args(argv)
     score_reps(args.reps, args.data_dir, args.atlas_dir, args.out_root, modality=args.modality,
                scenario_name=args.scenario, deficits=args.deficits,
@@ -569,7 +604,7 @@ def main(argv=None):
                panel=args.panel, only_panel=args.only_panel, dr=args.dr,
                dr_folds=args.dr_folds, dr_seed=args.dr_seed, score_on=args.score_on,
                validation_table_csv=args.validation_table, n_validation=args.n_validation,
-               save_predictions=args.save_predictions)
+               save_predictions=args.save_predictions, site_age_csv=args.site_age)
 
 
 if __name__ == "__main__":
