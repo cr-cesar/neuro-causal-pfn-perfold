@@ -362,6 +362,8 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
                      "evaluate_representation(redraw=...): update neuro-causal-pfn")
         if with_volume or with_nmf:
             sys.exit("--redraw redraws the encoders' trials; drop --with-volume / --with-nmf")
+        if score_on != "validation":
+            sys.exit("--redraw needs --score-on validation")
     rd_tag = (f"-redraw{int(redraw)}" + (f"-sub{int(round(100 * float(redraw_subset)))}"
                                          if float(redraw_subset) != 1.0 else "")) if redraw else ""
     rd_kw = {"redraw": int(redraw), "redraw_subset": float(redraw_subset)} if redraw else {}
