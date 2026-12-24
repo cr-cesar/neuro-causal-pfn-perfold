@@ -291,7 +291,8 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
                dr_seed: int = 0, score_on: str = "test",
                validation_table_csv: Optional[str] = None,
                n_validation: int = 1291, save_predictions: bool = False,
-               site_age_csv: Optional[str] = None) -> List[Dict]:
+               site_age_csv: Optional[str] = None, redraw: int = 0,
+               redraw_subset: float = 1.0) -> List[Dict]:
     """``save_predictions``: also write ``replica_predictions.csv.gz`` beside
     ``replica_results.csv``: one row per scored image, deficit, fold,
     classifier and learner (``giles_replica.evaluate_representation``'s
@@ -328,7 +329,17 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
     ``site_age_csv``: V10's label file (id, site, age). Every latent then
     carries u, V10's site one-hot and standardised age, fitted on each split's
     training side (``ncpfold.site_age``); folder and protocol get ``+siteage``.
-    No volume or NMF reference with it."""
+    No volume or NMF reference with it.
+
+    ``redraw``: Monte Carlo redraw r >= 1 of every virtual trial (design,
+    Section 8.5): the allocation is drawn from redraw r's own seed stream
+    (``giles_replica.REDRAW_SEED_STRIDE``), the same for every encoder, so
+    encoders stay paired within a redraw. ``redraw_subset`` < 1 also enrols
+    only that fraction of each trial's training patients, drawn without
+    replacement by fold, deficit and redraw (``giles_replica.redraw_rows``);
+    the scored images never change. Folder ``<channel>-redraw<r>[-sub<pct>]``,
+    protocol ``+redraw<r>[x<f>]``; redraw 0 is the original read and writes
+    nothing new. No volume or NMF reference with it."""
     import pandas as pd
 
     if save_predictions:
@@ -338,6 +349,22 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
                 q.kind is inspect.Parameter.VAR_KEYWORD for q in params.values()):
             sys.exit("--save-predictions needs the core package with "
                      "evaluate_representation(collect_preds=...): update neuro-causal-pfn")
+    if int(redraw) < 0 or not 0.0 < float(redraw_subset) <= 1.0:
+        sys.exit("--redraw must be >= 0 and --redraw-subset in (0, 1]")
+    if float(redraw_subset) != 1.0 and not redraw:
+        sys.exit("--redraw-subset needs --redraw r (r >= 1): redraw 0 is the original trial")
+    if redraw:
+        import inspect
+        params = inspect.signature(gr.evaluate_representation).parameters
+        if "redraw" not in params and not any(
+                q.kind is inspect.Parameter.VAR_KEYWORD for q in params.values()):
+            sys.exit("--redraw needs the core package with "
+                     "evaluate_representation(redraw=...): update neuro-causal-pfn")
+        if with_volume or with_nmf:
+            sys.exit("--redraw redraws the encoders' trials; drop --with-volume / --with-nmf")
+    rd_tag = (f"-redraw{int(redraw)}" + (f"-sub{int(round(100 * float(redraw_subset)))}"
+                                         if float(redraw_subset) != 1.0 else "")) if redraw else ""
+    rd_kw = {"redraw": int(redraw), "redraw_subset": float(redraw_subset)} if redraw else {}
 
     classifiers = ["logistic_regression", "extra_trees"]
     for name in estimators:
@@ -429,6 +456,12 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
             protocol += feat
             print(f"site and age added to every latent ({len(sa_info['site_codes'])} site codes "
                   f"+ standardised age, fitted on each training side)", flush=True)
+        if redraw:
+            protocol += f"+redraw{int(redraw)}" + (f"x{float(redraw_subset):g}"
+                                                   if float(redraw_subset) != 1.0 else "")
+            print(f"Monte Carlo redraw {int(redraw)}: allocations from their own seed stream"
+                  + (f", {float(redraw_subset):g} of each trial's training patients"
+                     if float(redraw_subset) != 1.0 else ", every training patient"), flush=True)
         channel = meta.get("channel", "primary")
         name = f"{meta['eid']}|{meta['label']}|seed{meta['seed']}|{meta.get('budget', 'chain')}|{channel}|{protocol}"
         print(f"scoring {name} ({task} task, {modality}, {scenario_name}) ...", flush=True)
@@ -437,7 +470,7 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
         res = gr.evaluate_representation(lookup, labels, pairs, scenario,
                                          n_folds=n_folds, deficits=deficits, folds=folds,
                                          classifiers=classifiers, learners=learners,
-                                         dr_folds=dr_folds, dr_seed=dr_seed, **extra)
+                                         dr_folds=dr_folds, dr_seed=dr_seed, **extra, **rd_kw)
         res.insert(0, "representation", name)
         agg = gr.headline_row(res)
         row = {"representation": name, "eid": meta["eid"], "label": meta["label"],
@@ -447,10 +480,11 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
         if sa_info:
             row["extra_features"] = "site,age"
             row["site_age_sha256"] = sa_info["site_age_sha256"]
+        row.update(rd_kw)
 
         out_dir = os.path.join(out_root, "replica", meta["eid"],
                                str(meta["label"]).replace("/", "_"), f"seed{meta['seed']}",
-                               channel + feat + ("-singles" if test_singles else "")
+                               channel + feat + rd_tag + ("-singles" if test_singles else "")
                                + ("-validation" if on_validation else ""))
         os.makedirs(out_dir, exist_ok=True)
         res.to_csv(os.path.join(out_dir, "replica_results.csv"), index=False)
@@ -465,7 +499,8 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
                                extra={"rep_dirs": list(unit_dirs), "task": task, "modality": modality,
                                       **({"extra_features": ["site", "age"],
                                           "site_age_sha256": sa_info["site_age_sha256"],
-                                          "site_codes": sa_info["site_codes"]} if sa_info else {})}))
+                                          "site_codes": sa_info["site_codes"]} if sa_info else {}),
+                                      **rd_kw}))
         print(f"  {name}: PEHE paper {row.get('pehe_paper_mean', float('nan')):.3f}  "
               f"(code-scale {agg['pehe_mean']:.3f}, {agg['classifier']}/{agg['learner']}, "
               f"{agg['n_deficits']} deficits) -> {out_dir}")
@@ -594,6 +629,14 @@ def main(argv=None):
     ap.add_argument("--site-age", default=None,
                     help="V10's label file (id,site,age): add V10's u (site one-hot, standardised "
                          "age, fitted on each training side) to every latent; folder tag +siteage")
+    ap.add_argument("--redraw", type=int, default=0,
+                    help="Monte Carlo redraw r >= 1 of every virtual trial: allocations from "
+                         "redraw r's own seed stream, the same for every encoder; folder tag "
+                         "-redraw<r> (0, the default, is the original read)")
+    ap.add_argument("--redraw-subset", type=float, default=1.0,
+                    help="with --redraw: enrol only this fraction of each trial's training "
+                         "patients, drawn without replacement by fold, deficit and redraw; "
+                         "folder tag -sub<pct>")
     args = ap.parse_args(argv)
     score_reps(args.reps, args.data_dir, args.atlas_dir, args.out_root, modality=args.modality,
                scenario_name=args.scenario, deficits=args.deficits,
@@ -604,7 +647,8 @@ def main(argv=None):
                panel=args.panel, only_panel=args.only_panel, dr=args.dr,
                dr_folds=args.dr_folds, dr_seed=args.dr_seed, score_on=args.score_on,
                validation_table_csv=args.validation_table, n_validation=args.n_validation,
-               save_predictions=args.save_predictions, site_age_csv=args.site_age)
+               save_predictions=args.save_predictions, site_age_csv=args.site_age,
+               redraw=args.redraw, redraw_subset=args.redraw_subset)
 
 
 if __name__ == "__main__":
