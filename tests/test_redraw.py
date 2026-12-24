@@ -85,6 +85,16 @@ def test_redraw_argument_checks(tmp_path):
         call(redraw=1, with_volume=True)
 
 
+def test_redraw_never_reads_the_test_folds(tmp_path, monkeypatch):
+    data_dir, rep, (ft, vt), *_ = _inputs(str(tmp_path))
+    monkeypatch.setattr(score.gr, "evaluate_representation",
+                        lambda *a, **k: pytest.fail("must not score"))
+    for kw in ({}, {"score_on": "test"}):                  # the default reads the test folds
+        with pytest.raises(SystemExit, match="needs --score-on validation"):
+            score.score_reps([rep], data_dir, "unused", str(tmp_path / "o"),
+                             fold_table_csv=ft, redraw=1, **kw)
+
+
 def test_cli_passes_redraw(monkeypatch):
     got = {}
     monkeypatch.setattr(score, "score_reps", lambda *a, **k: got.update(k))
