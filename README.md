@@ -73,6 +73,23 @@ A single fold by hand:
 python -m ncpfold.perfold --eid E3 --run 1 --seed 0 --fold 4 --data-dir "data/Full data"
 ```
 
+External read (Phase 1b, 27 Dec 2026): each fold's trained encoder, rebuilt
+from its checkpoint and checked against its stored training latents, encodes
+the pooled external maps; the UCLH test read's trials are scored on them and
+the registered sets (main, duplicates in, the seven scans in and out, SOOP's
+948) are read, pooled and by source, from the per-image predictions:
+
+```bash
+python -m ncpfold.external_pool --source soop=<manifest>,<verdicts> ... --duplicates <table> \
+    --reference <a training map> --out external_pool.tsv
+python -m ncpfold.external --labels-only --pool external_pool.tsv --data-dir "data/Full data" \
+    --atlas-dir data/atlases --labels-cache labels --out stage
+python -m ncpfold.external --reps outputs_perfold/V10/V10/seed0/folds --pool external_pool.tsv \
+    --data-dir "data/Full data" --atlas-dir data/atlases --fold-table fold_table_allsite.csv \
+    --labels-cache labels --out ext/V10_s0 --panel tabpfn --only-panel --dr \
+    --site-age labels_site_age_v10.csv     # the identifiable VAE only
+```
+
 Layout: `outputs_perfold/<eid>/<label>/seed<S>/fold<K>/` (checkpoints),
 `.../seed<S>/folds/fold<K>.npz` (latents), `outputs_perfold/replica/...`
 (scores), `outputs_perfold/folds/fold<K>/` (symlink folders, shared by all
