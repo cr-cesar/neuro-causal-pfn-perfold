@@ -55,6 +55,16 @@ unchanged):
   encoder itself must not read u (V10 is refused). Outputs carry the
   ``+siteage`` tag (``<split>+siteage/``, ``ext_sets+siteage.csv``), and the
   sets table adds ``<set>_with_age`` (the set's maps that have an age).
+- ``--v10-site uclh|kch`` (default ``shares``, the rule above; option of 28 Dec
+  2026, the sensitivity left open on 23 Dec 01:11): the identifiable VAE only.
+  Every external map with an age is encoded as a UCLH patient (``uclh``) or as
+  a King's patient (``kch``) instead of the share-weighted mean of the two; a
+  map without an age keeps the missing-age input of training (site 3, age
+  66.65) under both settings. The setting is written into each fold's latents
+  file and the encoding record, latents of one setting are never reused for
+  another, and the outputs carry the tag ``+site_uclh`` / ``+site_kch``. Not
+  with ``--latents-from`` (the latents must be encoded again) or with
+  ``--site-age-features``.
 
 Nothing here prints an image name: counts and errors only.
 """
@@ -80,6 +90,7 @@ LEARNER_COLS = {"one": "pehe_paper_s_learner_primary", "two": "pehe_paper_t_lear
 SITE_UCLH, SITE_KCH, SITE_MISSING_AGE = 1.0, 2.0, 3.0
 MISSING_AGE = 66.65
 SHARES = {"uclh": 4181, "kch": 2393}          # acquisition sites of the 6,574 training maps
+SITE_SETTINGS = ("shares", "uclh", "kch")    # --v10-site: the rule (default), or one site for every map
 
 
 # --------------------------------------------------------------------------- #
@@ -342,6 +353,27 @@ def site_shares(label_csv: str) -> Dict[str, float]:
                  f"{MISSING_AGE}; the rule was fixed on {SHARES['uclh']} and {SHARES['kch']}")
     tot = float(uclh + kch)
     return {"uclh": uclh / tot, "kch": kch / tot}
+
+
+def setting_shares(shares: Dict[str, float], setting: str = "shares") -> Dict[str, float]:
+    """The weights of the "as UCLH" and "as King's" encodings under a
+    ``--v10-site`` setting: the training shares (the rule, ``shares``), or the
+    whole weight on one site (``uclh``, ``kch``)."""
+    if setting == "shares":
+        return shares
+    if setting == "uclh":
+        return {"uclh": 1.0, "kch": 0.0}
+    if setting == "kch":
+        return {"uclh": 0.0, "kch": 1.0}
+    raise ValueError(f"--v10-site must be one of {SITE_SETTINGS}, got {setting!r}")
+
+
+def latents_reusable(z, digest: str, names: Sequence[str], setting: str = "shares") -> bool:
+    """Whether a stored external latents file can be reused: same pool, same
+    maps, and the same ``--v10-site`` setting (a file without the key was
+    written under the rule, ``shares``)."""
+    stored = str(z["site_setting"]) if "site_setting" in z.files else "shares"
+    return str(z["pool_sha1"]) == digest and list(z["names"]) == list(names) and stored == setting
 
 
 def external_u(element, names: Sequence[str], ages: Sequence[float]) -> Tuple[Dict, Dict, np.ndarray]:
@@ -716,7 +748,8 @@ def run(rep_dir: str, pool_tsv: str, data_dir: str, atlas_dir: str, fold_table_c
         dr: bool = True, dr_folds: int = 5, dr_seed: int = 0, scenario_name: str = "ideal",
         check_n: int = 8, check_tol: float = 1e-4, rule_tol: float = 1e-4, device: str = "auto",
         encode_only: bool = False, deficits: Optional[Sequence[int]] = None,
-        latents_from: Optional[str] = None, site_age_features: Optional[str] = None) -> Dict:
+        latents_from: Optional[str] = None, site_age_features: Optional[str] = None,
+        v10_site: str = "shares") -> Dict:
     import pandas as pd
 
     from neurocausalpfn.prior import giles_replica as gr
@@ -754,6 +787,15 @@ def run(rep_dir: str, pool_tsv: str, data_dir: str, atlas_dir: str, fold_table_c
         sys.exit("--out must be another folder than --latents-from: that read's files are only read")
     if site_age_features and str(meta.get("eid")) == "V10":
         sys.exit("--site-age-features: the identifiable VAE already reads site and age")
+    if v10_site not in SITE_SETTINGS:
+        sys.exit(f"--v10-site must be one of {SITE_SETTINGS}")
+    if v10_site != "shares":
+        if str(meta.get("eid")) != "V10":
+            sys.exit("--v10-site sets the identifiable VAE's site input; this encoder does not read one")
+        if latents_from:
+            sys.exit("--v10-site: the latents must be encoded again under the setting; drop --latents-from")
+        if site_age_features:
+            sys.exit("--v10-site and --site-age-features do not go together")
 
     u_table, shares, ages = None, None, None
     record = {"eid": meta["eid"], "label": meta["label"], "seed": int(meta["seed"]), "kind": spec.kind,
@@ -771,7 +813,7 @@ def run(rep_dir: str, pool_tsv: str, data_dir: str, atlas_dir: str, fold_table_c
         path = os.path.join(lat_dir, f"fold{k}.npz")
         if os.path.exists(path):
             with np.load(path, allow_pickle=False) as z:
-                if str(z["pool_sha1"]) == digest and list(z["names"]) == ext_names:
+                if latents_reusable(z, digest, ext_names, v10_site):
                     Zext[k] = z["Z"].copy()
                     print(f"fold {k}: external latents already encoded ({Zext[k].shape[1]} dims)", flush=True)
                     continue
@@ -791,17 +833,21 @@ def run(rep_dir: str, pool_tsv: str, data_dir: str, atlas_dir: str, fold_table_c
             ages = pd.to_numeric(scored["age"], errors="coerce").to_numpy(float)
             record["site_rule"] = {"shares": shares, "n_with_age": int(np.isfinite(ages).sum()),
                                    "n_missing_age": int((~np.isfinite(ages)).sum())}
+            if v10_site != "shares":
+                record["site_rule"]["setting"] = v10_site
+                record["site_rule"]["shares_used"] = setting_shares(shares, v10_site)
         gap = check_fold(enc, k, dev_files, tr, Ztr, check_n, stage_root, check_tol, u_table)
         if enc.needs_u:
-            Z, rgap = encode_with_rule(enc, ext_root, ext_names, ages, shares, rule_tol)
+            Z, rgap = encode_with_rule(enc, ext_root, ext_names, ages, setting_shares(shares, v10_site), rule_tol)
         else:
             Z, names = enc.encode_dir(ext_root)
             order = {n: i for i, n in enumerate(names)}
             Z, rgap = Z[[order[n] for n in ext_names]], None
         if not np.isfinite(Z).all():
             sys.exit(f"fold {k}: non-finite external latents")
+        extra = {"site_setting": np.array(v10_site)} if v10_site != "shares" else {}
         np.savez_compressed(path, Z=Z.astype(np.float32), names=np.array(ext_names),
-                            pool_sha1=np.array(digest), checkpoint=np.array(enc.checkpoint))
+                            pool_sha1=np.array(digest), checkpoint=np.array(enc.checkpoint), **extra)
         Zext[k] = Z
         record["folds"][k] = {"check_gap": gap, "rule_gap": rgap, "dims": int(Z.shape[1])}
         print(f"fold {k}: check gap {gap:.1e}" + (f", rule gap {rgap:.1e}" if rgap is not None else "")
@@ -834,6 +880,8 @@ def run(rep_dir: str, pool_tsv: str, data_dir: str, atlas_dir: str, fold_table_c
     learners = ("one", "two") + (("dr",) if dr else ())
     scenario = dict(gr.HEADLINE_SCENARIOS[scenario_name])
     s_folds, s_ext, tag, sets_pool = folds, Zext, "", pool
+    if v10_site != "shares":
+        tag = f"+site_{v10_site}"
     if site_age_features:                              # the base with site and age (V10's u)
         from .site_age import SITE_AGE_TAG, file_sha256, load_site_age
         site_dev, age_dev, _info = load_site_age(site_age_features, dev_files)
@@ -910,6 +958,10 @@ def main(argv=None):
     ap.add_argument("--site-age-features", default=None,
                     help="the identifiable VAE's label file: append V10's u to every latent before the "
                          "learners (the base with site and age); outputs get the +siteage tag")
+    ap.add_argument("--v10-site", default="shares", choices=list(SITE_SETTINGS),
+                    help="the identifiable VAE only: encode every external map with an age as a UCLH "
+                         "(uclh) or a King's (kch) patient instead of the training shares (shares, the "
+                         "rule); outputs get the +site_<setting> tag")
     a = ap.parse_args(argv)
     if a.labels_only:
         prepare_labels(a.pool, a.data_dir, a.atlas_dir, a.labels_cache, a.out, a.modality)
@@ -919,7 +971,8 @@ def main(argv=None):
     run(a.reps, a.pool, a.data_dir, a.atlas_dir, a.fold_table, a.out, a.labels_cache, a.site_age,
         a.modality, a.panel, a.only_panel, a.dr, a.dr_folds, a.dr_seed, check_n=a.check_n,
         check_tol=a.check_tol, rule_tol=a.rule_tol, device=a.device, encode_only=a.encode_only,
-        deficits=a.deficits, latents_from=a.latents_from, site_age_features=a.site_age_features)
+        deficits=a.deficits, latents_from=a.latents_from, site_age_features=a.site_age_features,
+        v10_site=a.v10_site)
 
 
 if __name__ == "__main__":
