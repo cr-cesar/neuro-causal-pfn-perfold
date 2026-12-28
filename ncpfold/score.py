@@ -44,6 +44,33 @@ standardised age, fitted on each split's training side) to every latent before
 the classifiers: the base encoder scored with site and age, the fair
 comparison for the identifiable VAE. Folder and protocol get a ``+siteage``
 tag. See ``ncpfold.site_age``.
+
+Paper B's estimators (28 Dec 2026; core package with the X-learner, explicit DR
+bases and the representation term). All off by default, and then every output
+file is byte-identical to before:
+
+``--learners L ...`` the learners to score, from one (S), two (T), dr, x (the
+X-learner of Kunzel et al. 2019, secondary like the DR-learner); default one two
+(plus dr with ``--dr``). ``--learners x dr`` skips the S- and T-learners, so a
+run can add estimators beside an earlier one without refitting it. The X-learner
+runs for every fitted classifier, each with its regressor twin (logistic
+regression: Ridge(alpha=1); ExtraTrees: ExtraTreesRegressor; tabpfn and tabicl:
+their packages' regressors).
+
+``--dr-bases B ...`` the bases that get the DR-learner (default, as before: the
+panel members of ``REGRESSOR_PANEL``, i.e. TabPFN); e.g. ``--dr-bases
+logistic_regression extra_trees tabicl``. Each must be a scored classifier.
+
+``--representation-term [REG]`` per virtual trial, the regressor REG (default
+tabpfn) fitted to the TRUE effect of the trial's training images on their
+latents, predicting the evaluation images: Phase 1's rung e (M-e), whose squared
+error is an upper bound on what the representation loses. Rows: classifier REG,
+learner ``oracle``, analysis ``bound``; per-image rows under
+``--save-predictions``. Read with ``ncpfold.decomposition``.
+
+These rows never enter the headline. The output folder is not tagged: give such
+a run its own ``--out-root``. Its headline row and ``images_scored.json`` record
+the learners and bases.
 """
 from __future__ import annotations
 
@@ -66,6 +93,67 @@ from .image_log import scoring_log, write_json  # noqa: E402
 from .site_age import SITE_AGE_TAG, load_site_age, with_site_age  # noqa: E402
 
 SCORE_ON = ("test", "validation")
+LEARNERS = ("one", "two", "dr", "x")
+
+
+def estimator_setup(classifiers: List[str], panel: Sequence[str], only_panel: bool, dr: bool,
+                    learners: Optional[Sequence[str]], dr_bases: Sequence[str],
+                    representation_term: Optional[str]):
+    """Paper B's estimators (``--learners``, ``--dr-bases``, ``--representation-term``):
+    registers the panel and the regressor twins the run needs, and returns
+    ``(classifiers, learners, keyword arguments for evaluate_representation,
+    record of the choices)``. Stops on a choice the run cannot honour."""
+    import inspect
+
+    params = inspect.signature(gr.evaluate_representation).parameters
+    if not {"x_classifiers", "dr_classifiers", "oracle"} <= set(params) and not any(
+            q.kind is inspect.Parameter.VAR_KEYWORD for q in params.values()):
+        sys.exit("--learners / --dr-bases / --representation-term need the core package with "
+                 "evaluate_representation(x_classifiers=, dr_classifiers=, oracle=): update neuro-causal-pfn")
+    from neurocausalpfn.pfn import panel as pn
+
+    chosen = list(learners) if learners is not None else ["one", "two"]
+    bad = sorted(set(chosen) - set(LEARNERS))
+    if bad:
+        sys.exit(f"unknown learner(s) {bad}; choose from {list(LEARNERS)}")
+    if dr and "dr" not in chosen:
+        chosen.append("dr")
+    if dr_bases and "dr" not in chosen:
+        sys.exit("--dr-bases needs the DR-learner: add --dr (or dr to --learners)")
+    chosen = [lr for lr in LEARNERS if lr in chosen]         # S, T, DR, X: earlier rows first
+    if panel:
+        pn.register_panel(list(panel), warm_up=True)          # classifiers; twins below, by name
+        classifiers = (classifiers if not only_panel else
+                       [c for c in classifiers if c not in gr.BUILTIN_CLASSIFIERS]) + list(panel)
+    fitted = [c for c in classifiers if c not in gr.ESTIMATORS]
+    dr_set: List[str] = []
+    if "dr" in chosen:
+        dr_set = list(dr_bases) if dr_bases else [p for p in panel if p in pn.REGRESSOR_PANEL]
+        if not dr_set:
+            sys.exit(f"the DR-learner needs a base with a regressor twin: --panel tabpfn, or --dr-bases "
+                     f"from {sorted(set(gr.BUILTIN_REGRESSORS) | set(pn.REGRESSOR_TWINS))}")
+        missing = [b for b in dr_set if b not in fitted]
+        if missing:
+            sys.exit(f"--dr-bases {missing} are not among the scored classifiers {fitted}")
+    x_set = fitted if "x" in chosen else []
+    oracle = [representation_term] if representation_term else []
+    if not chosen and not oracle and not any(c in gr.ESTIMATORS for c in classifiers):
+        sys.exit("nothing to score: --learners is empty and no --representation-term")
+    need = sorted(set(dr_set) | set(x_set) | set(oracle))
+    builtin = [n for n in need if n in gr.BUILTIN_REGRESSORS]
+    twins = [n for n in need if n in pn.REGRESSOR_TWINS]
+    other = [n for n in need if n not in builtin and n not in twins]
+    if other:
+        sys.exit(f"no regressor twin for {other} (X-learner, DR-learner or representation term); "
+                 f"twins exist for {sorted(set(gr.BUILTIN_REGRESSORS) | set(pn.REGRESSOR_TWINS))}")
+    gr.register_builtin_regressors(builtin)
+    pn.register_regressors(twins, warm_up=True)
+    record = {"learners": chosen, "dr_bases": dr_set, "x_bases": x_set,
+              "representation_term": representation_term or ""}
+    print(f"learners {chosen}; DR-learner bases {dr_set}; X-learner bases {x_set}; representation "
+          f"term {representation_term or 'none'}", flush=True)
+    return classifiers, tuple(chosen), {"dr_classifiers": dr_set, "x_classifiers": x_set,
+                                        "oracle": oracle}, record
 
 
 def fold_lookup(rep_dir: str, n: int):
@@ -292,7 +380,9 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
                validation_table_csv: Optional[str] = None,
                n_validation: int = 1291, save_predictions: bool = False,
                site_age_csv: Optional[str] = None, redraw: int = 0,
-               redraw_subset: float = 1.0) -> List[Dict]:
+               redraw_subset: float = 1.0, learners: Optional[Sequence[str]] = None,
+               dr_bases: Sequence[str] = (),
+               representation_term: Optional[str] = None) -> List[Dict]:
     """``save_predictions``: also write ``replica_predictions.csv.gz`` beside
     ``replica_results.csv``: one row per scored image, deficit, fold,
     classifier and learner (``giles_replica.evaluate_representation``'s
@@ -339,7 +429,11 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
     replacement by fold, deficit and redraw (``giles_replica.redraw_rows``);
     the scored images never change. Folder ``<channel>-redraw<r>[-sub<pct>]``,
     protocol ``+redraw<r>[x<f>]``; redraw 0 is the original read and writes
-    nothing new. No volume or NMF reference with it."""
+    nothing new. No volume or NMF reference with it.
+
+    ``learners``, ``dr_bases``, ``representation_term``: Paper B's estimators
+    (module docstring; ``estimator_setup``). None / empty / None, the defaults,
+    leave the run exactly as before."""
     import pandas as pd
 
     if save_predictions:
@@ -381,7 +475,13 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
         classifiers.append(name)
     if only_estimators and estimators:
         classifiers = classifiers[2:]        # the design's Tier 4: the fixed estimator alone
-    if panel:
+    est_kw: Dict = {}
+    est_record: Dict = {}
+    paper_b = learners is not None or bool(dr_bases) or bool(representation_term)
+    if paper_b:
+        classifiers, learners, est_kw, est_record = estimator_setup(
+            classifiers, panel, only_panel, dr, learners, dr_bases, representation_term)
+    elif panel:
         from neurocausalpfn.pfn.panel import REGRESSOR_PANEL, register_panel
         if dr and not any(p in REGRESSOR_PANEL for p in panel):
             sys.exit(f"--dr needs a panel member with a regressor ({sorted(REGRESSOR_PANEL)})")
@@ -390,7 +490,8 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
                        [c for c in classifiers if c not in gr.BUILTIN_CLASSIFIERS]) + list(panel)
     elif dr and not gr.REGRESSORS:
         sys.exit("--dr needs --panel tabpfn (the DR-learner's final stage uses TabPFN's regressor)")
-    learners = ("one", "two") + (("dr",) if dr else ())
+    if not paper_b:
+        learners = ("one", "two") + (("dr",) if dr else ())
 
     if groups_csv and fold_table_csv:
         sys.exit("--groups and --fold-table are exclusive: the table already fixes the folds")
@@ -472,7 +573,8 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
         res = gr.evaluate_representation(lookup, labels, pairs, scenario,
                                          n_folds=n_folds, deficits=deficits, folds=folds,
                                          classifiers=classifiers, learners=learners,
-                                         dr_folds=dr_folds, dr_seed=dr_seed, **extra, **rd_kw)
+                                         dr_folds=dr_folds, dr_seed=dr_seed, **extra, **rd_kw,
+                                         **est_kw)
         res.insert(0, "representation", name)
         agg = gr.headline_row(res)
         row = {"representation": name, "eid": meta["eid"], "label": meta["label"],
@@ -483,6 +585,8 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
             row["extra_features"] = "site,age"
             row["site_age_sha256"] = sa_info["site_age_sha256"]
         row.update(rd_kw)
+        if est_record:
+            row.update({k: ",".join(v) if isinstance(v, list) else v for k, v in est_record.items()})
 
         out_dir = os.path.join(out_root, "replica", meta["eid"],
                                str(meta["label"]).replace("/", "_"), f"seed{meta['seed']}",
@@ -502,7 +606,7 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
                                       **({"extra_features": ["site", "age"],
                                           "site_age_sha256": sa_info["site_age_sha256"],
                                           "site_codes": sa_info["site_codes"]} if sa_info else {}),
-                                      **rd_kw}))
+                                      **rd_kw, **est_record}))
         print(f"  {name}: PEHE paper {row.get('pehe_paper_mean', float('nan')):.3f}  "
               f"(code-scale {agg['pehe_mean']:.3f}, {agg['classifier']}/{agg['learner']}, "
               f"{agg['n_deficits']} deficits) -> {out_dir}")
@@ -639,6 +743,17 @@ def main(argv=None):
                     help="with --redraw: enrol only this fraction of each trial's training "
                          "patients, drawn without replacement by fold, deficit and redraw; "
                          "folder tag -sub<pct>")
+    ap.add_argument("--learners", nargs="*", default=None, choices=list(LEARNERS),
+                    help="Paper B: the learners to score (one = S, two = T, dr, x = X-learner); "
+                         "default one two (+ dr with --dr). E.g. '--learners x dr' adds estimators "
+                         "beside an earlier S/T run without refitting it")
+    ap.add_argument("--dr-bases", nargs="+", default=[],
+                    help="Paper B: the bases that get the DR-learner (default: TabPFN, as --dr always "
+                         "did), from logistic_regression, extra_trees, tabpfn, tabicl")
+    ap.add_argument("--representation-term", nargs="?", const="tabpfn", default=None,
+                    help="Paper B: per trial, a regressor (default tabpfn) fitted to the TRUE effect of "
+                         "the training images on their latents, predicting the evaluation images "
+                         "(M-e, rows learner 'oracle', analysis 'bound')")
     args = ap.parse_args(argv)
     score_reps(args.reps, args.data_dir, args.atlas_dir, args.out_root, modality=args.modality,
                scenario_name=args.scenario, deficits=args.deficits,
@@ -650,7 +765,8 @@ def main(argv=None):
                dr_folds=args.dr_folds, dr_seed=args.dr_seed, score_on=args.score_on,
                validation_table_csv=args.validation_table, n_validation=args.n_validation,
                save_predictions=args.save_predictions, site_age_csv=args.site_age,
-               redraw=args.redraw, redraw_subset=args.redraw_subset)
+               redraw=args.redraw, redraw_subset=args.redraw_subset, learners=args.learners,
+               dr_bases=args.dr_bases, representation_term=args.representation_term)
 
 
 if __name__ == "__main__":

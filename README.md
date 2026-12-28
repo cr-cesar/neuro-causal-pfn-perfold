@@ -90,6 +90,25 @@ python -m ncpfold.external --reps outputs_perfold/V10/V10/seed0/folds --pool ext
     --site-age labels_site_age_v10.csv     # the identifiable VAE only
 ```
 
+Paper B's estimators (28 Dec 2026; core package with the X-learner): the
+X-learner for every fitted base (`--learners ... x`), the DR-learner on any
+base with a regressor twin (`--dr-bases logistic_regression extra_trees tabicl`)
+and the representation term M-e (`--representation-term`, TabPFN's regressor
+fitted to the true effects), all secondary or bounds, never in a headline;
+`--learners x dr` adds them beside an earlier S/T run without refitting it.
+`ncpfold.decomposition` then reads the saved per-image predictions and writes
+Paper B's decomposition (no effect, representation, outcomes, estimator swap),
+per trial and pooled, with paired bootstrap intervals over the 32 trials and
+over patients. With none of the new flags every output is byte-identical to
+before (`qsub/check_flags_off.py` checks it against an older checkout):
+
+```bash
+python -m ncpfold.score ... --score-on validation --save-predictions \
+    --panel tabpfn tabicl --only-panel --learners x dr --dr-bases tabicl \
+    --representation-term tabpfn --out-root est/E13a_s0/receptor
+python -m ncpfold.decomposition --preds cross/ est/ --patients fold_table.csv --out decomposition
+```
+
 Layout: `outputs_perfold/<eid>/<label>/seed<S>/fold<K>/` (checkpoints),
 `.../seed<S>/folds/fold<K>.npz` (latents), `outputs_perfold/replica/...`
 (scores), `outputs_perfold/folds/fold<K>/` (symlink folders, shared by all
