@@ -90,6 +90,28 @@ python -m ncpfold.external --reps outputs_perfold/V10/V10/seed0/folds --pool ext
     --site-age labels_site_age_v10.csv     # the identifiable VAE only
 ```
 
+Two additions of 28 Dec 2026, both off by default. The base with site and age
+on the external maps (V10's u appended to the latents, the external site rule
+in u itself), reusing an earlier read's latents instead of encoding again:
+
+```bash
+python -m ncpfold.external --reps outputs_perfold/E13a/E13a/seed0/folds --pool external_pool.tsv \
+    --data-dir "data/Full data" --atlas-dir data/atlases --fold-table fold_table_allsite.csv \
+    --labels-cache labels --out ext_siteage/E13a_s0 --panel tabpfn --only-panel --dr \
+    --latents-from ext/E13a_s0 --site-age-features labels_site_age_v10.csv
+```
+
+The clinical baseline on the external read (NIHSS, age and sex; the external
+maps' values from the source manifests), CPU only, one learner per call:
+
+```bash
+python -m ncpfold.external_clinical --reps outputs_perfold/E13a/E13a/seed0/folds \
+    --latents-from ext/E13a_s0 --pool external_pool.tsv --data-dir "data/Full data" \
+    --atlas-dir data/atlases --fold-table fold_table_allsite.csv --labels-cache labels \
+    --clinical clinical_allsite_d08.csv --ext-clinical soop=<manifest> --ext-clinical isles24=<manifest> \
+    --ext-clinical isles22=<manifest> --learner one --out ext_clinical/E13a_s0_one
+```
+
 Paper B's estimators (28 Dec 2026; core package with the X-learner): the
 X-learner for every fitted base (`--learners ... x`), the DR-learner on any
 base with a regressor twin (`--dr-bases logistic_regression extra_trees tabicl`)

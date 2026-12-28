@@ -33,6 +33,29 @@ as a King's patient and the two latents are averaged with the training shares
 of the two sites (checked equal to one encoding with the shares as its site
 input); a patient without an age takes the missing-age value of training.
 
+Two options of 28 Dec 2026, both off by default (the read above is then
+unchanged):
+
+- ``--latents-from <dir>``: take the external latents an earlier external read
+  of the same encoder-seed stored in ``<dir>/latents`` (checked against this
+  pool: its digest and its list of maps) instead of encoding again. Nothing is
+  encoded and no checkpoint is loaded; ``<dir>`` is only read, and ``--out``
+  must be another folder.
+- ``--site-age-features <label file>``: the base with site and age, the fair
+  comparison for the identifiable VAE on the external read (validation: Board,
+  26 Dec 17:52; UCLH test: 28 Dec 15:45). V10's u is appended to every latent
+  before the learners, as ``score --site-age`` does: on fold k's training side
+  from the label file, with the site categories and the age mean and standard
+  deviation of that training side (``site_age.fit`` / ``transform``); on the
+  external maps by the external rule above, in u itself: a map with an age
+  gets the training shares of UCLH and King's in the two site columns and its
+  standardised age; a map without one gets the missing-age site and the
+  missing-age value, as V10 got. Because V10 reads u linearly (checked at
+  every encoding), this u is exactly the input V10's encoder received. The
+  encoder itself must not read u (V10 is refused). Outputs carry the
+  ``+siteage`` tag (``<split>+siteage/``, ``ext_sets+siteage.csv``), and the
+  sets table adds ``<set>_with_age`` (the set's maps that have an age).
+
 Nothing here prints an image name: counts and errors only.
 """
 from __future__ import annotations
@@ -366,6 +389,82 @@ def encode_with_rule(enc: FoldEncoder, root: str, names: Sequence[str], ages: Se
     return z[[order[n] for n in names]], gap
 
 
+def external_site_age_u(ages: Sequence[float], st: Dict, shares: Dict[str, float]) -> np.ndarray:
+    """V10's u for the external maps under the rule of 27 Dec, as extra
+    scoring columns (``--site-age-features``): one column per site category
+    of the training side (``site_age.fit``), then the standardised age. A map
+    with an age: the UCLH and King's columns hold the two sites' training
+    shares; a map without one: the missing-age site column holds 1 and the age
+    is the missing-age value. This is the u V10's encoder received (the mean
+    of the two encodings equals one encoding with this u)."""
+    ages = np.asarray(ages, dtype=np.float64)
+    has = np.isfinite(ages)
+    cats = [float(c) for c in st["site_categories"]]
+    need = {SITE_UCLH, SITE_KCH} | ({SITE_MISSING_AGE} if (~has).any() else set())
+    absent = sorted(need - set(cats))
+    if absent:
+        sys.exit(f"--site-age-features: site codes {absent} are not on this training side")
+    onehot = np.zeros((len(ages), len(cats)), dtype=np.float64)
+    onehot[has, cats.index(SITE_UCLH)] = shares["uclh"]
+    onehot[has, cats.index(SITE_KCH)] = shares["kch"]
+    if (~has).any():
+        onehot[~has, cats.index(SITE_MISSING_AGE)] = 1.0
+    agez = (np.where(has, ages, MISSING_AGE) - st["age_mean"]) / st["age_sd"]
+    return np.column_stack([onehot, agez]).astype(np.float32)
+
+
+def with_site_age_features(folds, Zext: Dict[int, np.ndarray], site_dev: np.ndarray, age_dev: np.ndarray,
+                           ages_ext: Sequence[float], shares: Dict[str, float]):
+    """The folds' stored training latents and the external latents with u
+    appended, fold by fold: u fitted on fold k's training side only, as
+    ``site_age.with_site_age`` does for the validation and test reads."""
+    from .site_age import fit, transform
+
+    out_folds, out_ext = [], {}
+    for k, (tr, te, Ztr) in enumerate(folds):
+        st = fit(site_dev[tr], age_dev[tr])
+        u_tr = transform(site_dev[tr], age_dev[tr], st)
+        u_ext = external_site_age_u(ages_ext, st, shares)
+        out_folds.append((tr, te, np.concatenate([Ztr, u_tr.astype(Ztr.dtype)], axis=1)))
+        out_ext[k] = np.concatenate([Zext[k], u_ext.astype(Zext[k].dtype)], axis=1)
+    return out_folds, out_ext
+
+
+def with_age_sets(pool):
+    """The pool with ``in_<set>_with_age`` added for every set: the set's maps
+    that have an age (``--site-age-features`` reads them as a sensitivity)."""
+    import pandas as pd
+
+    p = pool.copy()
+    has = pd.to_numeric(p["age"], errors="coerce").notna()
+    for s in pool_sets(pool):
+        p[f"in_{s}_with_age"] = ((p[f"in_{s}"] == 1) & has).astype(int)
+    return p
+
+
+def stored_external_latents(src: str, n_folds: int, digest: str, names: Sequence[str]):
+    """The external latents an earlier external read stored in
+    ``<src>/latents/fold<k>.npz``, checked against this pool (its digest and
+    its list of maps). Returns them and each file's SHA-256 (16 characters)."""
+    from .site_age import file_sha256
+
+    Z, sha = {}, {}
+    for k in range(n_folds):
+        path = os.path.join(src, "latents", f"fold{k}.npz")
+        if not os.path.isfile(path):
+            sys.exit(f"--latents-from: fold {k} has no stored external latents")
+        with np.load(path, allow_pickle=False) as z:
+            if str(z["pool_sha1"]) != digest:
+                sys.exit(f"--latents-from: fold {k}'s latents were encoded for another pool")
+            if list(z["names"]) != list(names):
+                sys.exit(f"--latents-from: fold {k}'s latents list other maps")
+            Zk = z["Z"].copy()
+        if not np.isfinite(Zk).all():
+            sys.exit(f"--latents-from: fold {k}'s latents are not finite")
+        Z[k], sha[k] = Zk, file_sha256(path)[:16]
+    return Z, sha
+
+
 # --------------------------------------------------------------------------- #
 # Staging, labels, the check
 # --------------------------------------------------------------------------- #
@@ -616,7 +715,8 @@ def run(rep_dir: str, pool_tsv: str, data_dir: str, atlas_dir: str, fold_table_c
         modalities: Sequence[str] = SPLITS, panel: Sequence[str] = ("tabpfn",), only_panel: bool = True,
         dr: bool = True, dr_folds: int = 5, dr_seed: int = 0, scenario_name: str = "ideal",
         check_n: int = 8, check_tol: float = 1e-4, rule_tol: float = 1e-4, device: str = "auto",
-        encode_only: bool = False, deficits: Optional[Sequence[int]] = None) -> Dict:
+        encode_only: bool = False, deficits: Optional[Sequence[int]] = None,
+        latents_from: Optional[str] = None, site_age_features: Optional[str] = None) -> Dict:
     import pandas as pd
 
     from neurocausalpfn.prior import giles_replica as gr
@@ -650,6 +750,10 @@ def run(rep_dir: str, pool_tsv: str, data_dir: str, atlas_dir: str, fold_table_c
     folds = stored_folds(rep_dir, meta, dev_files, fold_table, table_md5)
     if len(folds) != n_folds:
         sys.exit(f"{rep_dir}: {len(folds)} folds, meta says {n_folds}")
+    if latents_from and os.path.realpath(latents_from) == os.path.realpath(out):
+        sys.exit("--out must be another folder than --latents-from: that read's files are only read")
+    if site_age_features and str(meta.get("eid")) == "V10":
+        sys.exit("--site-age-features: the identifiable VAE already reads site and age")
 
     u_table, shares, ages = None, None, None
     record = {"eid": meta["eid"], "label": meta["label"], "seed": int(meta["seed"]), "kind": spec.kind,
@@ -658,7 +762,12 @@ def run(rep_dir: str, pool_tsv: str, data_dir: str, atlas_dir: str, fold_table_c
     lat_dir = os.path.join(out, "latents")
     os.makedirs(lat_dir, exist_ok=True)
     Zext: Dict[int, np.ndarray] = {}
+    if latents_from:                                   # --latents-from: nothing is encoded
+        Zext, record["latents_from_sha256"] = stored_external_latents(latents_from, n_folds, digest, ext_names)
+        print(f"external latents of {n_folds} folds read from an earlier read; nothing encoded", flush=True)
     for k, (tr, _te, Ztr) in enumerate(folds):
+        if k in Zext:
+            continue
         path = os.path.join(lat_dir, f"fold{k}.npz")
         if os.path.exists(path):
             with np.load(path, allow_pickle=False) as z:
@@ -667,6 +776,8 @@ def run(rep_dir: str, pool_tsv: str, data_dir: str, atlas_dir: str, fold_table_c
                     print(f"fold {k}: external latents already encoded ({Zext[k].shape[1]} dims)", flush=True)
                     continue
         enc = load_fold_encoder(os.path.join(var_dir, f"fold{k}"), spec, dev, atlas_dir=atlas_dir)
+        if site_age_features and enc.needs_u:
+            sys.exit("--site-age-features: this encoder already reads site and age")
         if enc.needs_u and u_table is None:
             if not site_age:
                 sys.exit(f"{spec.label} reads site and age: pass --site-age (its label file)")
@@ -722,9 +833,25 @@ def run(rep_dir: str, pool_tsv: str, data_dir: str, atlas_dir: str, fold_table_c
     classifier = panel[0] if panel else "logistic_regression"
     learners = ("one", "two") + (("dr",) if dr else ())
     scenario = dict(gr.HEADLINE_SCENARIOS[scenario_name])
+    s_folds, s_ext, tag, sets_pool = folds, Zext, "", pool
+    if site_age_features:                              # the base with site and age (V10's u)
+        from .site_age import SITE_AGE_TAG, file_sha256, load_site_age
+        site_dev, age_dev, _info = load_site_age(site_age_features, dev_files)
+        sa_shares = site_shares(site_age_features)
+        ages_ext = pd.to_numeric(scored["age"], errors="coerce").to_numpy(float)
+        s_folds, s_ext = with_site_age_features(folds, Zext, site_dev, age_dev, ages_ext, sa_shares)
+        tag, sets_pool = SITE_AGE_TAG, with_age_sets(pool)
+        sa_record = {"site_age_sha256": file_sha256(site_age_features)[:16], "shares": sa_shares,
+                     "n_with_age": int(np.isfinite(ages_ext).sum()),
+                     "n_missing_age": int((~np.isfinite(ages_ext)).sum()),
+                     "extra_columns": int(s_ext[0].shape[1] - Zext[0].shape[1])}
+        with open(os.path.join(out, f"score_record{tag}.json"), "w") as f:
+            json.dump(sa_record, f, indent=1, default=str)
+        print(f"site and age appended ({sa_record['extra_columns']} columns): {sa_record['n_with_age']} external "
+              f"maps with an age, {sa_record['n_missing_age']} without", flush=True)
     preds_by_split = {}
     for modality in modalities:
-        sdir = os.path.join(out, modality)
+        sdir = os.path.join(out, modality + tag)
         res_path, pred_path = os.path.join(sdir, "replica_results.csv"), os.path.join(sdir, "replica_predictions.csv.gz")
         if os.path.exists(res_path) and os.path.exists(pred_path):
             print(f"{modality}: already scored", flush=True)
@@ -734,18 +861,18 @@ def run(rep_dir: str, pool_tsv: str, data_dir: str, atlas_dir: str, fold_table_c
         labels_dev = labels_cached(dev_files, pairs, modality, labels_cache, "dev")
         labels_ext = labels_cached(ext_files, pairs, modality, labels_cache, "ext")
         print(f"{modality}: scoring {len(ext_names)} external maps on {n_folds} folds ...", flush=True)
-        res, preds = score_pool(folds, Zext, labels_dev, labels_ext, pairs, scenario,
+        res, preds = score_pool(s_folds, s_ext, labels_dev, labels_ext, pairs, scenario,
                                 classifiers, learners, dr_folds, dr_seed, deficits)
         os.makedirs(sdir, exist_ok=True)
-        res.insert(0, "representation", f"{meta['eid']}|{meta['label']}|seed{meta['seed']}|external")
+        res.insert(0, "representation", f"{meta['eid']}|{meta['label']}|seed{meta['seed']}|external{tag}")
         res.to_csv(res_path, index=False)
         preds.to_csv(pred_path, index=False, compression="gzip")
         preds_by_split[modality] = preds
         print(f"{modality}: {len(res)} result rows", flush=True)
-    table = set_table(preds_by_split, pool, classifier=classifier)
+    table = set_table(preds_by_split, sets_pool, classifier=classifier)
     table.insert(0, "encoder", meta["eid"])
     table.insert(1, "seed", int(meta["seed"]))
-    table.to_csv(os.path.join(out, "ext_sets.csv"), index=False)
+    table.to_csv(os.path.join(out, f"ext_sets{tag}.csv"), index=False)
     main = table[(table["set"] == pool_sets(pool)[0]) & (table["source"] == "pooled")]
     print(f"sets table: {len(table)} rows; first set pooled: {main['deficit'].nunique()} deficits, "
           f"mean S-learner effect error {main[LEARNER_COLS['one']].mean():.4f}", flush=True)
@@ -777,6 +904,12 @@ def main(argv=None):
     ap.add_argument("--encode-only", action="store_true")
     ap.add_argument("--deficits", type=int, nargs="*", default=None,
                     help="dry runs only: score these networks (1..16) instead of all 16")
+    ap.add_argument("--latents-from", default=None,
+                    help="an earlier external read's --out of the same encoder-seed: use the external "
+                         "latents it stored (checked against this pool) instead of encoding again")
+    ap.add_argument("--site-age-features", default=None,
+                    help="the identifiable VAE's label file: append V10's u to every latent before the "
+                         "learners (the base with site and age); outputs get the +siteage tag")
     a = ap.parse_args(argv)
     if a.labels_only:
         prepare_labels(a.pool, a.data_dir, a.atlas_dir, a.labels_cache, a.out, a.modality)
@@ -786,7 +919,7 @@ def main(argv=None):
     run(a.reps, a.pool, a.data_dir, a.atlas_dir, a.fold_table, a.out, a.labels_cache, a.site_age,
         a.modality, a.panel, a.only_panel, a.dr, a.dr_folds, a.dr_seed, check_n=a.check_n,
         check_tol=a.check_tol, rule_tol=a.rule_tol, device=a.device, encode_only=a.encode_only,
-        deficits=a.deficits)
+        deficits=a.deficits, latents_from=a.latents_from, site_age_features=a.site_age_features)
 
 
 if __name__ == "__main__":
