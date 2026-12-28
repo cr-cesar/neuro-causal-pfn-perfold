@@ -71,6 +71,22 @@ learner ``oracle``, analysis ``bound``; per-image rows under
 These rows never enter the headline. The output folder is not tagged: give such
 a run its own ``--out-root``. Its headline row and ``images_scored.json`` record
 the learners and bases.
+
+Paper A's construct-shift check and deficit x rule analysis (28 Dec 2026;
+registration 6.7 and 6.9, design 5.4.4 and 8.5; core ``trial_rules``). All off
+by default, and then every output file is byte-identical to before:
+
+``--voxel-cut V`` binarises the maps at V instead of 0.5 and ``--half-cut H``
+cuts a half's coverage at H instead of 5 %, for enrolment and effect alike (the
+trial built another way); ``--graded-map`` reads the coverage from the map
+without binarising it. Each gets its own label cache. ``--rule R`` keeps every
+network's enrolment and replaces the true effect and the outcome draws by a rule
+of ``trial_rules.RULES``: the second family (volume_threshold, volume_graded,
+centroid_threshold, centroid_graded), the graded coverage rules (coverage_s1 to
+coverage_s4, at the half cut) or the null rule; the ideal scenario only. Folder
+and protocol get the tags ``+vc<V>``, ``+hc<H>``, ``+gmap`` and ``+<rule>``, in
+that order, after ``+siteage``. ``--labels-only`` computes (or reads) the label
+table of the options given and stops, so the labels can be prepared on CPU.
 """
 from __future__ import annotations
 
@@ -250,15 +266,39 @@ def restrict_test(folds, mask: np.ndarray):
     return [(tr, te[mask[te]]) for tr, te in folds]
 
 
-def cached_labels(files: Sequence[str], pairs, images_dir: str, modality: str, cache_dir: str):
+def construct_options(voxel_cut: Optional[float] = None, half_cut: Optional[float] = None,
+                      graded_map: bool = False, coverage: bool = False) -> Dict:
+    """The label options that differ from the Giles trial's (none for the default trial)."""
+    out: Dict = {}
+    if voxel_cut is not None and float(voxel_cut) != gr.DISCO_THRESH:
+        out["disco_thresh"] = float(voxel_cut)
+    if half_cut is not None and float(half_cut) != gr.ROI_THRESH:
+        out["roi_thresh"] = float(half_cut)
+    if graded_map:
+        out["graded_map"] = True
+    if coverage:
+        out["coverage"] = True
+    return out
+
+
+def cached_labels(files: Sequence[str], pairs, images_dir: str, modality: str, cache_dir: str,
+                  options: Optional[Dict] = None):
+    """The label table of ``files``, cached by listing and, when ``options`` (``construct_options``) is not
+    empty, by those options too; without options, the file name and the call are the ones they always were."""
     import pandas as pd
 
     os.makedirs(cache_dir, exist_ok=True)
     digest = hashlib.sha1(("\n".join(os.path.basename(f) for f in files)).encode()).hexdigest()[:10]
-    path = os.path.join(cache_dir, f"labels_{modality}_{os.path.basename(images_dir.rstrip('/'))}_{digest}.csv")
+    options = dict(options or {})
+    suffix = ""
+    if options:
+        suffix = ("_vc%g" % options.get("disco_thresh", gr.DISCO_THRESH)
+                  + "_hc%g" % options.get("roi_thresh", gr.ROI_THRESH)
+                  + ("_gmap" if options.get("graded_map") else "") + ("_cov" if options.get("coverage") else ""))
+    path = os.path.join(cache_dir, f"labels_{modality}_{os.path.basename(images_dir.rstrip('/'))}_{digest}{suffix}.csv")
     if os.path.exists(path):
         return pd.read_csv(path)
-    labels = gr.label_images(files, pairs)
+    labels = gr.label_images(files, pairs, **options)
     labels.to_csv(path, index=False)
     return labels
 
@@ -382,7 +422,10 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
                site_age_csv: Optional[str] = None, redraw: int = 0,
                redraw_subset: float = 1.0, learners: Optional[Sequence[str]] = None,
                dr_bases: Sequence[str] = (),
-               representation_term: Optional[str] = None) -> List[Dict]:
+               representation_term: Optional[str] = None,
+               voxel_cut: Optional[float] = None, half_cut: Optional[float] = None,
+               graded_map: bool = False, rule: Optional[str] = None,
+               labels_only: bool = False) -> List[Dict]:
     """``save_predictions``: also write ``replica_predictions.csv.gz`` beside
     ``replica_results.csv``: one row per scored image, deficit, fold,
     classifier and learner (``giles_replica.evaluate_representation``'s
@@ -433,7 +476,12 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
 
     ``learners``, ``dr_bases``, ``representation_term``: Paper B's estimators
     (module docstring; ``estimator_setup``). None / empty / None, the defaults,
-    leave the run exactly as before."""
+    leave the run exactly as before.
+
+    ``voxel_cut``, ``half_cut``, ``graded_map``, ``rule``: the trial built
+    another way (module docstring); None / None / False / None, the defaults,
+    leave the run exactly as before. ``labels_only``: prepare the label table
+    of these options and stop."""
     import pandas as pd
 
     if save_predictions:
@@ -461,6 +509,39 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
     rd_tag = (f"-redraw{int(redraw)}" + (f"-sub{int(round(100 * float(redraw_subset)))}"
                                          if float(redraw_subset) != 1.0 else "")) if redraw else ""
     rd_kw = {"redraw": int(redraw), "redraw_subset": float(redraw_subset)} if redraw else {}
+    construct = construct_options(voxel_cut, half_cut, graded_map)
+    rule_kw: Dict = {}
+    construct_record: Dict = {}
+    if rule is not None:
+        from neurocausalpfn.prior import trial_rules as tr_rules
+        if rule not in tr_rules.RULES:
+            sys.exit(f"unknown --rule {rule!r}; choose from {list(tr_rules.RULES)}")
+        if scenario_name != "ideal":
+            sys.exit("--rule draws its own outcomes with randomised allocation: use the ideal scenario")
+        if rule in tr_rules.COVERAGE_LEVELS:
+            construct["coverage"] = True
+        rule_kw = {"rule": rule, "rule_split": modality,
+                   "rule_half_cut": float(half_cut) if half_cut is not None else gr.ROI_THRESH}
+    if construct or rule is not None:
+        import inspect
+        if with_volume or with_nmf:
+            sys.exit("--voxel-cut / --half-cut / --graded-map / --rule build the encoders' trials another way; "
+                     "drop --with-volume / --with-nmf")
+        def _takes(fn, names):
+            params = inspect.signature(fn).parameters
+            return set(names) <= set(params) or any(
+                q.kind is inspect.Parameter.VAR_KEYWORD for q in params.values())
+        if not _takes(gr.label_images, construct) or (
+                rule is not None and not _takes(gr.evaluate_representation, ("rule", "rule_split"))):
+            sys.exit("--voxel-cut / --half-cut / --graded-map / --rule need the core package with "
+                     "label_images(graded_map=, coverage=) and evaluate_representation(rule=): "
+                     "update neuro-causal-pfn")
+        construct_record = {"voxel_cut": float(voxel_cut) if voxel_cut is not None else gr.DISCO_THRESH,
+                            "half_cut": float(half_cut) if half_cut is not None else gr.ROI_THRESH,
+                            "graded_map": bool(graded_map), "rule": rule or ""}
+    ctag = (("+vc%g" % construct["disco_thresh"] if "disco_thresh" in construct else "")
+            + ("+hc%g" % construct["roi_thresh"] if "roi_thresh" in construct else "")
+            + ("+gmap" if construct.get("graded_map") else "") + (f"+{rule}" if rule else ""))
 
     classifiers = ["logistic_regression", "extra_trees"]
     for name in estimators:
@@ -532,8 +613,18 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
             files_by_task[task] = list_images(images_dir)
             if not files_by_task[task]:
                 sys.exit(f"no images under {images_dir}")
-            labels_by_task[task] = cached_labels(files_by_task[task], pairs, images_dir,
-                                                 modality, os.path.join(out_root, "labels"))
+            labels_by_task[task] = (cached_labels(files_by_task[task], pairs, images_dir, modality,
+                                                  os.path.join(out_root, "labels"), construct)
+                                    if construct else
+                                    cached_labels(files_by_task[task], pairs, images_dir,
+                                                  modality, os.path.join(out_root, "labels")))
+            if labels_only:
+                print(f"labels ready for {task} ({modality}"
+                      + (f", {construct}" if construct else "") + f"): {len(files_by_task[task])} images",
+                      flush=True)
+                continue
+        if labels_only:
+            continue
         files, labels = files_by_task[task], labels_by_task[task]
         if site_age_csv and task not in site_age_by_task:
             site_age_by_task[task] = load_site_age(site_age_csv, files)
@@ -559,6 +650,9 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
             protocol += feat
             print(f"site and age added to every latent ({len(sa_info['site_codes'])} site codes "
                   f"+ standardised age, fitted on each training side)", flush=True)
+        if ctag:
+            protocol += ctag
+            print(f"trial built another way: {construct_record}", flush=True)
         if redraw:
             protocol += f"+redraw{int(redraw)}" + (f"x{float(redraw_subset):g}"
                                                    if float(redraw_subset) != 1.0 else "")
@@ -574,7 +668,7 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
                                          n_folds=n_folds, deficits=deficits, folds=folds,
                                          classifiers=classifiers, learners=learners,
                                          dr_folds=dr_folds, dr_seed=dr_seed, **extra, **rd_kw,
-                                         **est_kw)
+                                         **est_kw, **rule_kw)
         res.insert(0, "representation", name)
         agg = gr.headline_row(res)
         row = {"representation": name, "eid": meta["eid"], "label": meta["label"],
@@ -585,12 +679,13 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
             row["extra_features"] = "site,age"
             row["site_age_sha256"] = sa_info["site_age_sha256"]
         row.update(rd_kw)
+        row.update(construct_record)
         if est_record:
             row.update({k: ",".join(v) if isinstance(v, list) else v for k, v in est_record.items()})
 
         out_dir = os.path.join(out_root, "replica", meta["eid"],
                                str(meta["label"]).replace("/", "_"), f"seed{meta['seed']}",
-                               channel + feat + rd_tag + ("-singles" if test_singles else "")
+                               channel + feat + ctag + rd_tag + ("-singles" if test_singles else "")
                                + ("-validation" if on_validation else ""))
         os.makedirs(out_dir, exist_ok=True)
         res.to_csv(os.path.join(out_dir, "replica_results.csv"), index=False)
@@ -606,12 +701,14 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
                                       **({"extra_features": ["site", "age"],
                                           "site_age_sha256": sa_info["site_age_sha256"],
                                           "site_codes": sa_info["site_codes"]} if sa_info else {}),
-                                      **rd_kw, **est_record}))
+                                      **rd_kw, **est_record, **construct_record}))
         print(f"  {name}: PEHE paper {row.get('pehe_paper_mean', float('nan')):.3f}  "
               f"(code-scale {agg['pehe_mean']:.3f}, {agg['classifier']}/{agg['learner']}, "
               f"{agg['n_deficits']} deficits) -> {out_dir}")
         summaries.append(row)
 
+    if labels_only:
+        return summaries
     if with_volume or with_nmf:
         # reference points on the same folds, task = first rep's task
         task = next(iter(files_by_task))
@@ -754,6 +851,21 @@ def main(argv=None):
                     help="Paper B: per trial, a regressor (default tabpfn) fitted to the TRUE effect of "
                          "the training images on their latents, predicting the evaluation images "
                          "(M-e, rows learner 'oracle', analysis 'bound')")
+    ap.add_argument("--voxel-cut", type=float, default=None,
+                    help="Paper A construct shift: binarise the maps at this value instead of 0.5 "
+                         "(enrolment and effect); folder tag +vc<V>")
+    ap.add_argument("--half-cut", type=float, default=None,
+                    help="Paper A construct shift: a half counts as covered above this fraction instead of "
+                         "0.05 (enrolment and effect; also the cut of the graded coverage rules); tag +hc<H>")
+    ap.add_argument("--graded-map", action="store_true",
+                    help="Paper A construct shift: a half's coverage from the map itself, without "
+                         "binarising it; tag +gmap")
+    ap.add_argument("--rule", default=None,
+                    help="Paper A: replace each enrolled lesion's true effect and the outcome draws by a "
+                         "trial rule (volume_threshold, volume_graded, centroid_threshold, centroid_graded, "
+                         "coverage_s1 .. coverage_s4, null); ideal scenario only; tag +<rule>")
+    ap.add_argument("--labels-only", action="store_true",
+                    help="compute (or read) the label table of the options given, then stop")
     args = ap.parse_args(argv)
     score_reps(args.reps, args.data_dir, args.atlas_dir, args.out_root, modality=args.modality,
                scenario_name=args.scenario, deficits=args.deficits,
@@ -766,7 +878,9 @@ def main(argv=None):
                validation_table_csv=args.validation_table, n_validation=args.n_validation,
                save_predictions=args.save_predictions, site_age_csv=args.site_age,
                redraw=args.redraw, redraw_subset=args.redraw_subset, learners=args.learners,
-               dr_bases=args.dr_bases, representation_term=args.representation_term)
+               dr_bases=args.dr_bases, representation_term=args.representation_term,
+               voxel_cut=args.voxel_cut, half_cut=args.half_cut, graded_map=args.graded_map,
+               rule=args.rule, labels_only=args.labels_only)
 
 
 if __name__ == "__main__":
