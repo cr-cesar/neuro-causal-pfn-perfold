@@ -66,6 +66,24 @@ unchanged):
   with ``--latents-from`` (the latents must be encoded again) or with
   ``--site-age-features``.
 
+Paper B's options (31 Dec 2026; as ``ncpfold.score`` has them), all off by default, and then every output file
+is byte-identical to before:
+
+- ``--learners {one,two,dr,x} ...``, ``--dr-bases B ...`` and ``--representation-term [REG]``: the X-learner, the
+  DR-learner on any base with a regressor twin and the representation term M-e (``score.estimator_setup``).
+  ``--panel`` with no member scores logistic regression and ExtraTrees alone (CPU).
+- ``--estimators E ...`` (``--only-estimators``): in-context estimators, scored by a forward pass: a trained
+  Neuro-CausalPFN checkpoint (``pfn.pt``; several as ``NAME=path/pfn.pt``, scored as ``pfn_NAME``) or
+  ``causalpfn``. A checkpoint trained on one encoder-seed's latents belongs with that seed's read.
+- ``--rule R``: the trial rule of ``trial_rules`` (e.g. ``coverage_s4``, the linear rule; ``null``), as
+  ``score --rule``: same enrolment, the rule's true effect and common random numbers, indexed by the training
+  map's row, so a training slice draws what the validation read draws. The coverage rules read coverage labels
+  (their own cache files; ``--labels-only --rule R`` writes them). Outputs carry ``+<rule>``.
+- With any of these, ``ext_sets_all<tags>.csv`` adds one row per (set, source, split, deficit, classifier,
+  learner): patients, folds, ``pehe_paper`` and ``mse`` (means over folds of the fold's value on the set's
+  patients, as the sets table), with ``none/no_effect`` (predicting no effect) beside the fitted estimators.
+  ``ext_sets<tags>.csv`` keeps its columns for the first panel member.
+
 Nothing here prints an image name: counts and errors only.
 """
 from __future__ import annotations
@@ -530,23 +548,28 @@ def _link(target: str, path: str) -> None:
             shutil.copyfile(target, path)
 
 
-def labels_cached(files: Sequence[str], pairs, modality: str, cache_dir: str, tag: str):
+def labels_cached(files: Sequence[str], pairs, modality: str, cache_dir: str, tag: str,
+                  options: Optional[Dict] = None):
     """``label_images`` of ``files`` (the trials' susceptibility labels),
     cached by the files' names; written atomically so parallel jobs never
-    read a partial file."""
+    read a partial file. ``options`` (e.g. ``{"coverage": True}`` for the
+    coverage rules) go to ``label_images`` and into the file name; without
+    them the file is the one it always was."""
     import pandas as pd
 
     from neurocausalpfn.prior import giles_replica as gr
 
     os.makedirs(cache_dir, exist_ok=True)
     digest = hashlib.sha1("\n".join(os.path.basename(f) for f in files).encode()).hexdigest()[:10]
-    path = os.path.join(cache_dir, f"labels_{modality}_{tag}_{digest}.csv")
+    options = dict(options or {})
+    suffix = "".join(f"_{k}" for k in sorted(options))
+    path = os.path.join(cache_dir, f"labels_{modality}_{tag}_{digest}{suffix}.csv")
     if os.path.exists(path):
         df = pd.read_csv(path)
         if list(df["filename"]) != [os.path.basename(f) for f in files]:
             sys.exit(f"cached labels {path} do not list the same maps")
         return df
-    df = gr.label_images(files, pairs, progress=False)
+    df = gr.label_images(files, pairs, progress=False, **options)
     tmp = f"{path}.tmp{os.getpid()}"
     df.to_csv(tmp, index=False)
     os.replace(tmp, path)
@@ -631,9 +654,10 @@ def stored_folds(rep_dir: str, meta: Dict, dev_files: Sequence[str], fold_table,
 
 
 def score_pool(folds, Zext: Dict[int, np.ndarray], labels_dev, labels_ext, pairs, scenario,
-               classifiers, learners, dr_folds=5, dr_seed=0, deficits=None):
+               classifiers, learners, dr_folds=5, dr_seed=0, deficits=None, **kw):
     """Fold k: training side = the test read's (rows of ``labels_dev``, stored
-    latents), evaluation side = every external row with fold k's latents."""
+    latents), evaluation side = every external row with fold k's latents.
+    ``kw`` goes to ``evaluate_representation`` (Paper B's estimators, a rule)."""
     import pandas as pd
 
     from neurocausalpfn.prior import giles_replica as gr
@@ -661,7 +685,7 @@ def score_pool(folds, Zext: Dict[int, np.ndarray], labels_dev, labels_ext, pairs
     res = gr.evaluate_representation(_lookup, labels, pairs, scenario, n_folds=len(folds),
                                      folds=ext_folds, classifiers=classifiers, learners=learners,
                                      dr_folds=dr_folds, dr_seed=dr_seed, collect_preds=preds,
-                                     deficits=deficits)
+                                     deficits=deficits, **kw)
     return res, pd.DataFrame(preds)
 
 
@@ -703,18 +727,113 @@ def set_table(preds_by_split: Dict[str, "object"], pool, classifier: str = "tabp
     return pd.DataFrame(rows)
 
 
+def set_table_all(preds_by_split: Dict[str, "object"], pool) -> "object":
+    """Paper B's long sets table: one row per (set, source, split, deficit, classifier, learner) with the
+    patients, the folds, ``pehe_paper`` and ``mse`` (each the mean over folds of the fold's value on the set's
+    patients, as ``set_table``), plus ``none``/``no_effect``: predicting no effect (tau_hat = 0) on the same
+    patients. Aggregates only."""
+    import pandas as pd
+
+    sources = ["pooled"] + sorted(pool["source"].unique())
+    rows = []
+    for sname in pool_sets(pool):
+        members = pool[(pool[f"in_{sname}"] == 1) & (pool["scored"] == 1)]
+        for src in sources:
+            keep = set(members["name"] if src == "pooled" else members.loc[members["source"] == src, "name"])
+            for split, P in preds_by_split.items():
+                Q = P[P["filename"].isin(keep)]
+                for (deficit, cname, learner), g in Q.groupby(["deficit", "classifier", "learner"], sort=False):
+                    tau = 2.0 * g["y_true"].to_numpy(float) - 1.0
+                    err = (g["p1"].to_numpy(float) - g["p0"].to_numpy(float) - tau) ** 2
+                    per = pd.DataFrame({"fold": g["fold"].to_numpy(), "err": err, "tau2": tau ** 2})
+                    by = per.groupby("fold")
+                    rows.append({"set": sname, "source": src, "split": split, "deficit": deficit,
+                                 "classifier": cname, "learner": learner,
+                                 "analysis": str(g["analysis"].iloc[0]) if "analysis" in g else "",
+                                 "n_patients": int(g["filename"].nunique()), "n_set": len(keep),
+                                 "n_folds": int(by.ngroups),
+                                 "pehe_paper": float(np.sqrt(by["err"].mean()).mean()),
+                                 "mse": float(by["err"].mean().mean()),
+                                 "_none_pehe": float(np.sqrt(by["tau2"].mean()).mean()),
+                                 "_none_mse": float(by["tau2"].mean().mean())})
+    t = pd.DataFrame(rows)
+    if t.empty:
+        return t
+    key = ["set", "source", "split", "deficit"]
+    none = t.groupby(key, sort=False).agg(n_patients=("n_patients", "max"), n_set=("n_set", "first"),
+                                          n_folds=("n_folds", "max"), pehe_paper=("_none_pehe", "first"),
+                                          mse=("_none_mse", "first")).reset_index()
+    none["classifier"], none["learner"], none["analysis"] = "none", "no_effect", "reference"
+    t = pd.concat([t.drop(columns=["_none_pehe", "_none_mse"]), none[t.columns.drop(["_none_pehe", "_none_mse"])]],
+                  ignore_index=True)
+    return t
+
+
+def register_estimators(estimators: Sequence[str]) -> List[str]:
+    """In-context estimators scored by a forward pass, registered in the replica: ``causalpfn``, a trained
+    Neuro-CausalPFN checkpoint ``path/pfn.pt`` (scored as ``pfn``, as ``score --estimators``) or several as
+    ``NAME=path/pfn.pt`` (scored as ``pfn_NAME``). Returns the classifier names."""
+    from neurocausalpfn.prior import giles_replica as gr
+
+    names: List[str] = []
+    plain = [e for e in estimators if e.endswith(".pt") and "=" not in e]
+    if len(plain) > 1:
+        sys.exit("several checkpoints: name each one as NAME=path/pfn.pt")
+    for e in estimators:
+        if e == "causalpfn":
+            from neurocausalpfn.pfn.estimator import CausalPFNEstimator
+            gr.register_estimator("causalpfn", CausalPFNEstimator()); names.append("causalpfn")
+            continue
+        name, _, path = e.rpartition("=") if "=" in e else ("", "", e)
+        if not path.endswith(".pt"):
+            sys.exit(f"unknown estimator {e!r}: give causalpfn, path/pfn.pt or NAME=path/pfn.pt")
+        if not os.path.isfile(path):
+            sys.exit(f"no checkpoint at {path}")
+        cname = f"pfn_{name}" if name else "pfn"
+        if cname in names:
+            sys.exit(f"estimator name {cname} given twice")
+        from neurocausalpfn.pfn.estimator import PFNEstimator
+        gr.register_estimator(cname, PFNEstimator(path))
+        names.append(cname)
+        print(f"{cname}: checkpoint {os.path.basename(os.path.dirname(path))}/{os.path.basename(path)}, "
+              f"md5 {_file_md5(path)[:12]}", flush=True)
+    return names
+
+
+def _file_md5(path: str) -> str:
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        for blk in iter(lambda: f.read(1 << 20), b""):
+            h.update(blk)
+    return h.hexdigest()
+
+
+def rule_options(rule: Optional[str]):
+    """(label options, evaluate_representation keywords without the split, tag) of ``--rule``."""
+    if rule is None:
+        return {}, {}, ""
+    from neurocausalpfn.prior import giles_replica as gr
+    from neurocausalpfn.prior import trial_rules as tr_rules
+    if rule not in tr_rules.RULES:
+        sys.exit(f"unknown --rule {rule!r}; choose from {list(tr_rules.RULES)}")
+    opts = {"coverage": True} if rule in tr_rules.COVERAGE_LEVELS else {}
+    return opts, {"rule": rule, "rule_half_cut": gr.ROI_THRESH}, f"+{rule}"
+
+
 # --------------------------------------------------------------------------- #
 # Driver
 # --------------------------------------------------------------------------- #
 def prepare_labels(pool_tsv: str, data_dir: str, atlas_dir: str, labels_cache: str, out: str,
-                   modalities: Sequence[str] = SPLITS) -> Dict[str, int]:
+                   modalities: Sequence[str] = SPLITS, rule: Optional[str] = None) -> Dict[str, int]:
     """The trials' labels of the training listing and of the pool's scored
     maps, for each split, written to the shared cache once before the
-    encoder jobs start (they read it; none recomputes it)."""
+    encoder jobs start (they read it; none recomputes it). With ``rule``, the
+    labels that rule reads (coverage labels for the coverage rules)."""
     from neurocausalpfn.prior import giles_replica as gr
 
     from .folds import list_images, modality_dirs, task_dir
 
+    lopts = rule_options(rule)[0]
     pool = read_pool(pool_tsv)
     scored = pool[pool["scored"] == 1].reset_index(drop=True)
     root = stage(os.path.join(out, "stage", "external"), dict(zip(scored["name"], scored["disco"])))
@@ -723,8 +842,10 @@ def prepare_labels(pool_tsv: str, data_dir: str, atlas_dir: str, labels_cache: s
     out_counts = {}
     for modality in modalities:
         pairs = gr.load_atlas_pairs(atlas_dir, modality)
-        dl = labels_cached(dev_files, pairs, modality, labels_cache, "dev")
-        el = labels_cached(ext_files, pairs, modality, labels_cache, "ext")
+        dl = (labels_cached(dev_files, pairs, modality, labels_cache, "dev", lopts) if lopts
+              else labels_cached(dev_files, pairs, modality, labels_cache, "dev"))
+        el = (labels_cached(ext_files, pairs, modality, labels_cache, "ext", lopts) if lopts
+              else labels_cached(ext_files, pairs, modality, labels_cache, "ext"))
         cols = [c for c in el.columns if c.endswith("_W0") or c.endswith("_W1")]
         out_counts[modality] = {"dev": len(dl), "ext": len(el),
                                 "ext_in_no_trial": int((el[cols].sum(axis=1) == 0).sum())}
@@ -749,7 +870,9 @@ def run(rep_dir: str, pool_tsv: str, data_dir: str, atlas_dir: str, fold_table_c
         check_n: int = 8, check_tol: float = 1e-4, rule_tol: float = 1e-4, device: str = "auto",
         encode_only: bool = False, deficits: Optional[Sequence[int]] = None,
         latents_from: Optional[str] = None, site_age_features: Optional[str] = None,
-        v10_site: str = "shares") -> Dict:
+        v10_site: str = "shares", learners: Optional[Sequence[str]] = None, dr_bases: Sequence[str] = (),
+        representation_term: Optional[str] = None, rule: Optional[str] = None,
+        estimators: Sequence[str] = (), only_estimators: bool = False) -> Dict:
     import pandas as pd
 
     from neurocausalpfn.prior import giles_replica as gr
@@ -871,13 +994,36 @@ def run(rep_dir: str, pool_tsv: str, data_dir: str, atlas_dir: str, fold_table_c
     if encode_only:
         return record
 
-    classifiers = list(panel) if only_panel else ["logistic_regression", "extra_trees"] + list(panel)
-    if panel:
-        _register_panel(list(panel), dr)
-    elif dr:
-        sys.exit("--dr needs --panel tabpfn")
-    classifier = panel[0] if panel else "logistic_regression"
-    learners = ("one", "two") + (("dr",) if dr else ())
+    paper_b = (learners is not None or bool(dr_bases) or bool(representation_term) or rule is not None
+               or bool(estimators))
+    est_kw: Dict = {}
+    est_record: Dict = {}
+    lopts, rule_kw, rtag = rule_options(rule)
+    if paper_b:                                        # Paper B's options (31 Dec 2026)
+        from .score import estimator_setup
+        if rule is not None and scenario_name != "ideal":
+            sys.exit("--rule draws its own outcomes with randomised allocation: use the ideal scenario")
+        est_names = register_estimators(estimators)
+        if only_estimators and not est_names:
+            sys.exit("--only-estimators needs --estimators")
+        base = est_names if only_estimators else ["logistic_regression", "extra_trees"] + est_names
+        classifiers, learners, est_kw, est_record = estimator_setup(
+            base, panel, only_panel and not only_estimators, dr, learners, dr_bases, representation_term)
+        if only_estimators:
+            classifiers = [c for c in classifiers if c not in gr.BUILTIN_CLASSIFIERS]
+        if rule is not None:
+            est_record["rule"] = rule
+        if est_names:
+            est_record["estimators"] = est_names
+    else:
+        classifiers = list(panel) if only_panel else ["logistic_regression", "extra_trees"] + list(panel)
+        if panel:
+            _register_panel(list(panel), dr)
+        elif dr:
+            sys.exit("--dr needs --panel tabpfn")
+        learners = ("one", "two") + (("dr",) if dr else ())
+    classifier = panel[0] if panel else ("logistic_regression" if not paper_b or not classifiers
+                                         else classifiers[0])
     scenario = dict(gr.HEADLINE_SCENARIOS[scenario_name])
     s_folds, s_ext, tag, sets_pool = folds, Zext, "", pool
     if v10_site != "shares":
@@ -897,6 +1043,10 @@ def run(rep_dir: str, pool_tsv: str, data_dir: str, atlas_dir: str, fold_table_c
             json.dump(sa_record, f, indent=1, default=str)
         print(f"site and age appended ({sa_record['extra_columns']} columns): {sa_record['n_with_age']} external "
               f"maps with an age, {sa_record['n_missing_age']} without", flush=True)
+    tag += rtag
+    if paper_b:
+        with open(os.path.join(out, f"score_choices{tag}.json"), "w") as f:
+            json.dump(est_record, f, indent=1, default=str)
     preds_by_split = {}
     for modality in modalities:
         sdir = os.path.join(out, modality + tag)
@@ -906,11 +1056,16 @@ def run(rep_dir: str, pool_tsv: str, data_dir: str, atlas_dir: str, fold_table_c
             preds_by_split[modality] = pd.read_csv(pred_path)
             continue
         pairs = gr.load_atlas_pairs(atlas_dir, modality)
-        labels_dev = labels_cached(dev_files, pairs, modality, labels_cache, "dev")
-        labels_ext = labels_cached(ext_files, pairs, modality, labels_cache, "ext")
+        if lopts:
+            labels_dev = labels_cached(dev_files, pairs, modality, labels_cache, "dev", lopts)
+            labels_ext = labels_cached(ext_files, pairs, modality, labels_cache, "ext", lopts)
+        else:
+            labels_dev = labels_cached(dev_files, pairs, modality, labels_cache, "dev")
+            labels_ext = labels_cached(ext_files, pairs, modality, labels_cache, "ext")
         print(f"{modality}: scoring {len(ext_names)} external maps on {n_folds} folds ...", flush=True)
+        kw = dict(est_kw, **({**rule_kw, "rule_split": modality} if rule_kw else {}))
         res, preds = score_pool(s_folds, s_ext, labels_dev, labels_ext, pairs, scenario,
-                                classifiers, learners, dr_folds, dr_seed, deficits)
+                                classifiers, learners, dr_folds, dr_seed, deficits, **kw)
         os.makedirs(sdir, exist_ok=True)
         res.insert(0, "representation", f"{meta['eid']}|{meta['label']}|seed{meta['seed']}|external{tag}")
         res.to_csv(res_path, index=False)
@@ -921,6 +1076,16 @@ def run(rep_dir: str, pool_tsv: str, data_dir: str, atlas_dir: str, fold_table_c
     table.insert(0, "encoder", meta["eid"])
     table.insert(1, "seed", int(meta["seed"]))
     table.to_csv(os.path.join(out, f"ext_sets{tag}.csv"), index=False)
+    if paper_b:
+        long = set_table_all(preds_by_split, sets_pool)
+        long.insert(0, "encoder", meta["eid"])
+        long.insert(1, "seed", int(meta["seed"]))
+        long.to_csv(os.path.join(out, f"ext_sets_all{tag}.csv"), index=False)
+        print(f"long sets table: {len(long)} rows, {long[['classifier', 'learner']].drop_duplicates().shape[0]} "
+              f"estimators (no effect included)", flush=True)
+    if paper_b and (table.empty or LEARNER_COLS["one"] not in table.columns):
+        print(f"sets table: {len(table)} rows ({classifier}: no S-learner rows)", flush=True)
+        return record
     main = table[(table["set"] == pool_sets(pool)[0]) & (table["source"] == "pooled")]
     print(f"sets table: {len(table)} rows; first set pooled: {main['deficit'].nunique()} deficits, "
           f"mean S-learner effect error {main[LEARNER_COLS['one']].mean():.4f}", flush=True)
@@ -962,9 +1127,25 @@ def main(argv=None):
                     help="the identifiable VAE only: encode every external map with an age as a UCLH "
                          "(uclh) or a King's (kch) patient instead of the training shares (shares, the "
                          "rule); outputs get the +site_<setting> tag")
+    ap.add_argument("--learners", nargs="*", default=None, choices=["one", "two", "dr", "x"],
+                    help="Paper B: the learners (one = S, two = T, dr, x = X-learner); default one two (+ dr with --dr)")
+    ap.add_argument("--dr-bases", nargs="+", default=[],
+                    help="Paper B: the bases that get the DR-learner (default TabPFN, as --dr), from "
+                         "logistic_regression, extra_trees, tabpfn, tabicl")
+    ap.add_argument("--representation-term", nargs="?", const="tabpfn", default=None,
+                    help="Paper B: the representation term M-e, a regressor (default tabpfn) fitted to the true "
+                         "effects of the training maps")
+    ap.add_argument("--rule", default=None,
+                    help="Paper B: a trial rule of trial_rules (coverage_s4 = the linear rule, null, ...); "
+                         "ideal scenario only; outputs get +<rule>")
+    ap.add_argument("--estimators", nargs="*", default=[],
+                    help="Paper B: in-context estimators scored by a forward pass: path/pfn.pt (as pfn), "
+                         "NAME=path/pfn.pt (as pfn_NAME; several), or causalpfn")
+    ap.add_argument("--only-estimators", action="store_true",
+                    help="with --estimators: no logistic regression / extra trees")
     a = ap.parse_args(argv)
     if a.labels_only:
-        prepare_labels(a.pool, a.data_dir, a.atlas_dir, a.labels_cache, a.out, a.modality)
+        prepare_labels(a.pool, a.data_dir, a.atlas_dir, a.labels_cache, a.out, a.modality, rule=a.rule)
         return
     if not a.reps or not a.fold_table:
         ap.error("--reps and --fold-table are needed (except with --labels-only)")
@@ -972,7 +1153,9 @@ def main(argv=None):
         a.modality, a.panel, a.only_panel, a.dr, a.dr_folds, a.dr_seed, check_n=a.check_n,
         check_tol=a.check_tol, rule_tol=a.rule_tol, device=a.device, encode_only=a.encode_only,
         deficits=a.deficits, latents_from=a.latents_from, site_age_features=a.site_age_features,
-        v10_site=a.v10_site)
+        v10_site=a.v10_site, learners=a.learners, dr_bases=a.dr_bases,
+        representation_term=a.representation_term, rule=a.rule, estimators=a.estimators,
+        only_estimators=a.only_estimators)
 
 
 if __name__ == "__main__":
