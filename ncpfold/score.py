@@ -425,7 +425,7 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
                representation_term: Optional[str] = None,
                voxel_cut: Optional[float] = None, half_cut: Optional[float] = None,
                graded_map: bool = False, rule: Optional[str] = None,
-               labels_only: bool = False) -> List[Dict]:
+               labels_only: bool = False, propensity: str = "fixed") -> List[Dict]:
     """``save_predictions``: also write ``replica_predictions.csv.gz`` beside
     ``replica_results.csv``: one row per scored image, deficit, fold,
     classifier and learner (``giles_replica.evaluate_representation``'s
@@ -542,6 +542,22 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
     ctag = (("+vc%g" % construct["disco_thresh"] if "disco_thresh" in construct else "")
             + ("+hc%g" % construct["roi_thresh"] if "roi_thresh" in construct else "")
             + ("+gmap" if construct.get("graded_map") else "") + (f"+{rule}" if rule else ""))
+    # Paper B (31 Dec 2026): the DR- and X-learners with each trial's propensity (estimated from the latents,
+    # or the simulator's true one, "simulator") instead of 0.5, allowed under location bias; folder and protocol get
+    # +<scenario>+prop_<version>. Default "fixed": nothing changes.
+    prop_kw: Dict = {}
+    ptag = ""
+    if propensity != "fixed":
+        import inspect
+        if propensity not in ("estimated", "simulator"):
+            sys.exit("--propensity must be fixed, estimated or simulator")
+        params = inspect.signature(gr.evaluate_representation).parameters
+        if "propensity" not in params and not any(q.kind is inspect.Parameter.VAR_KEYWORD
+                                                  for q in params.values()):
+            sys.exit("--propensity needs the core package with evaluate_representation(propensity=): "
+                     "update neuro-causal-pfn")
+        prop_kw = {"propensity": propensity}
+        ptag = f"+{scenario_name}+prop_{propensity}"
 
     classifiers = ["logistic_regression", "extra_trees"]
     for name in estimators:
@@ -653,6 +669,10 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
         if ctag:
             protocol += ctag
             print(f"trial built another way: {construct_record}", flush=True)
+        if ptag:
+            protocol += ptag
+            print(f"scenario {scenario_name}: DR- and X-learners with the {propensity} propensity "
+                  f"(clipped to [0.05, 0.95])", flush=True)
         if redraw:
             protocol += f"+redraw{int(redraw)}" + (f"x{float(redraw_subset):g}"
                                                    if float(redraw_subset) != 1.0 else "")
@@ -668,7 +688,7 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
                                          n_folds=n_folds, deficits=deficits, folds=folds,
                                          classifiers=classifiers, learners=learners,
                                          dr_folds=dr_folds, dr_seed=dr_seed, **extra, **rd_kw,
-                                         **est_kw, **rule_kw)
+                                         **est_kw, **rule_kw, **prop_kw)
         res.insert(0, "representation", name)
         agg = gr.headline_row(res)
         row = {"representation": name, "eid": meta["eid"], "label": meta["label"],
@@ -682,10 +702,19 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
         row.update(construct_record)
         if est_record:
             row.update({k: ",".join(v) if isinstance(v, list) else v for k, v in est_record.items()})
+        if prop_kw and len(res) and "alloc_auc" in res.columns:
+            per_trial = res.groupby(["deficit", "fold"])[["alloc_auc", "alloc_auc_true", "share_clipped"]].first()
+            row.update({"propensity": propensity, "scenario_name": scenario_name,
+                        "alloc_auc_mean": float(per_trial["alloc_auc"].mean()),
+                        "alloc_auc_true_mean": float(per_trial["alloc_auc_true"].mean()),
+                        "share_clipped_mean": float(per_trial["share_clipped"].mean())})
+            print(f"  allocation predicted from the latents: cross-fitted AUC {row['alloc_auc_mean']:.3f} "
+                  f"(true propensity {row['alloc_auc_true_mean']:.3f}); clipped share "
+                  f"{row['share_clipped_mean']:.3f}", flush=True)
 
         out_dir = os.path.join(out_root, "replica", meta["eid"],
                                str(meta["label"]).replace("/", "_"), f"seed{meta['seed']}",
-                               channel + feat + ctag + rd_tag + ("-singles" if test_singles else "")
+                               channel + feat + ctag + ptag + rd_tag + ("-singles" if test_singles else "")
                                + ("-validation" if on_validation else ""))
         os.makedirs(out_dir, exist_ok=True)
         res.to_csv(os.path.join(out_dir, "replica_results.csv"), index=False)
@@ -866,6 +895,10 @@ def main(argv=None):
                          "coverage_s1 .. coverage_s4, null); ideal scenario only; tag +<rule>")
     ap.add_argument("--labels-only", action="store_true",
                     help="compute (or read) the label table of the options given, then stop")
+    ap.add_argument("--propensity", default="fixed", choices=["fixed", "estimated", "simulator"],
+                    help="Paper B: the DR- and X-learners' propensity: fixed 0.5 (default), estimated from "
+                         "the latents (cross-fitted logistic regression) or the simulator's true one (simulator), both "
+                         "clipped to [0.05, 0.95]; allows them under location bias; tag +<scenario>+prop_<v>")
     args = ap.parse_args(argv)
     score_reps(args.reps, args.data_dir, args.atlas_dir, args.out_root, modality=args.modality,
                scenario_name=args.scenario, deficits=args.deficits,
@@ -880,7 +913,7 @@ def main(argv=None):
                redraw=args.redraw, redraw_subset=args.redraw_subset, learners=args.learners,
                dr_bases=args.dr_bases, representation_term=args.representation_term,
                voxel_cut=args.voxel_cut, half_cut=args.half_cut, graded_map=args.graded_map,
-               rule=args.rule, labels_only=args.labels_only)
+               rule=args.rule, labels_only=args.labels_only, propensity=args.propensity)
 
 
 if __name__ == "__main__":
