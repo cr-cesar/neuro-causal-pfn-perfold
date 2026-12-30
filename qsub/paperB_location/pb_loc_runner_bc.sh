@@ -10,7 +10,8 @@
 # time and checked here). Runs only after the Board entry and the go.
 # Phase 0: strength 0 with the simulator's propensity (= 0.5, the fixed value) on seed 0 must reproduce the stored
 # 28 Dec values (S, T and DR from the cross run, X from the est run) within 0.0005 per split and deficit; else
-# nothing more runs. Card, flag and stop time as the 30 Dec runners: PAPERB_HAS_CARD set while this runs; it waits
+# nothing more runs. The reference is an aggregate table (split, deficit, mean over folds of one/two/dr/x), built on
+# Myriad from the 28 Dec copies (~/Scratch/paperB_31dec/location_ref/loc_phase0_ref.csv) and staged to $IN. Card, flag and stop time as the 30 Dec runners: PAPERB_HAS_CARD set while this runs; it waits
 # for the card (logs at 40 minutes, starts beside a job only after 3 hours); no new scoring after 1 Jan 21:00 London.
 # A failed item is logged and skipped. Prints no patient-level names.
 # Usage: bash pb_loc_runner_bc.sh [--dry-run]   (dry run: checks and lists the queue, scores nothing, no flag)
@@ -18,7 +19,7 @@ set -uo pipefail
 umask 077
 DRY=0; [ "${1:-}" = --dry-run ] && DRY=1
 B=/scratch0/ccornejo; MY=$B/my; P=$B/paperB_31dec/location; IN=$B/paperB_30dec/inputs; SC=$B/scorecheck_22dec
-C=$B/code_location_31dec; REF=${REF:-$B/paperB_28dec}
+C=$B/code_location_31dec; REF=${REF:-$IN/loc_phase0_ref.csv}
 MAPS="$MY/v45_timing/phase1b/allsite/Full data"; FTA=$MY/v45_timing/phase1b/allsite/fold_table_allsite.csv
 FTV=$MY/g1_rerun/in/export_bcb/fold_table.csv; AT=$MY/neuro-causal-pfn/data/atlases; DEFLAB=$MY/v45_timing/score_val
 FLAG=$B/PAPERB_HAS_CARD; LOG=$P/loc.log; STOP=$(TZ=Europe/London date -d "2027-01-01 21:00:00" +%s)
@@ -45,8 +46,8 @@ for S in 0 1 2; do F=$IN/E13a/E13a/seed$S/folds
   [ "$(ls $F/fold?.npz 2>/dev/null | wc -l)" -eq 10 ] && [ -f $F/meta.json ] || { say "inputs incomplete: E13a seed $S"; ok=0; }; done
 for p in "$MAPS" $FTA $FTV $AT/2mm_parcellations $SC/tabpfn_cache; do [ -e "$p" ] || { say "missing: $(basename "$p")"; ok=0; }; done
 for m in receptor genetics; do ls $DEFLAB/$m/labels/labels_${m}_*.csv > /dev/null 2>&1 || { say "missing: default labels ($m)"; ok=0; }
-  for k in cross est; do ls $REF/$k/E13a_s0/$m/replica/E13a/E13a/seed0/disconnectome-validation/replica_results.csv > /dev/null 2>&1 \
-    || { say "missing: phase-0 reference $k ($m) under $REF"; ok=0; }; done; done
+  done
+[ -s $REF ] || { say "missing: phase-0 reference $REF"; ok=0; }
 python -c "import torch, tabpfn, ncpfold.score; from neurocausalpfn.prior import giles_replica as g; assert 'location_bias_040' in g.HEADLINE_SCENARIOS and hasattr(g, 'estimate_propensity'); assert torch.cuda.is_available()" 2>/dev/null \
   || { say "environment: imports, the propensity code or CUDA failed"; ok=0; }
 [ $ok -eq 1 ] || { say "checks failed; nothing runs"; exit 2; }
@@ -94,15 +95,13 @@ if [ ! -f $P/phase0.ok ]; then
   item ideal simulator 0 one,two,x,dr || { say "phase 0: scoring failed; nothing more runs"; exit 1; }
   python - "$P/loc/ideal/simulator/E13a_s0" "$REF" <<'PY' >> $LOG 2>&1 || { say "phase 0: the stored values are not reproduced; nothing more runs"; exit 1; }
 import glob, sys, pandas as pd
-o, ref = sys.argv[1], sys.argv[2]
-rel = "replica/E13a/E13a/seed0/disconnectome-validation/replica_results.csv"
+o, ref = sys.argv[1], pd.read_csv(sys.argv[2]).set_index(["split", "deficit"])
 mx = {}
 for m in ("receptor", "genetics"):
     f = glob.glob(f"{o}/{m}/replica/E13a/E13a/seed0/*+ideal+prop_simulator-validation/replica_results.csv"); assert len(f) == 1, f
     new = pd.read_csv(f[0]); new = new[new.classifier == "tabpfn"]
-    old = pd.concat([pd.read_csv(f"{ref}/{k}/E13a_s0/{m}/{rel}") for k in ("cross", "est")]); old = old[old.classifier == "tabpfn"]
     for lrn in ("one", "two", "dr", "x"):
-        a = new[new.learner == lrn].groupby("deficit").pehe_paper.mean(); b = old[old.learner == lrn].groupby("deficit").pehe_paper.mean()
+        a = new[new.learner == lrn].groupby("deficit").pehe_paper.mean(); b = ref.loc[m][lrn]
         assert len(a) == 16 and len(b) == 16, (m, lrn, len(a), len(b))
         mx[lrn] = max(mx.get(lrn, 0.0), float((a - b.reindex(a.index)).abs().max()))
 print("phase 0: largest difference from the stored 28 Dec values: " + ", ".join(f"{k} {v:.2e}" for k, v in mx.items()) + "; tolerance 0.0005")
