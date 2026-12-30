@@ -247,3 +247,44 @@ def test_cli_passes_the_options(monkeypatch):
     ext.main(["--reps", "r", "--pool", "p", "--data-dir", "d", "--atlas-dir", "a", "--fold-table", "t",
               "--out", "o", "--labels-cache", "l"])
     assert got["learners"] is None and got["rule"] is None and got["estimators"] == []
+
+
+def test_read_table_script(tmp_path):
+    """qsub/paperB_external/ext_paperb_table.py on synthetic long tables: differences paired on split, seed and
+    deficit, averaged over splits and seeds, t interval over the deficits; no pass mark."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "_xtab", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                              "qsub", "paperB_external", "ext_paperb_table.py"))
+    xtab = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(xtab)
+    rng = np.random.default_rng(0)
+    nets = ["airport", "bus"]
+    for part, ests, seeds, tag in (("sharp_panel", [("tabpfn", "one"), ("tabpfn", "x"), ("none", "no_effect")],
+                                    (0, 1, 2), ""),
+                                   ("nets", [("pfn_" + n, "in_context") for n in nets] + [("none", "no_effect")],
+                                    (0,), ""),
+                                   ("linear", [("tabpfn", "one"), ("tabpfn", "oracle")], (0, 1, 2), "+coverage_s4")):
+        for s in seeds:
+            rows = []
+            for split in ("receptor", "genetics"):
+                for d in range(16):
+                    for src in ("pooled", "soop", "isles24"):
+                        for c, lr in ests:
+                            v = 0.3 + 0.01 * d + (0.05 if lr == "x" else 0) + (0.2 if lr == "no_effect" else 0)
+                            rows.append({"encoder": "E13a", "seed": s, "set": "main", "source": src, "split": split,
+                                         "deficit": f"n{d}", "classifier": c, "learner": lr, "analysis": "a",
+                                         "n_patients": 40, "n_set": 50, "n_folds": 10,
+                                         "pehe_paper": v + 0.001 * rng.normal(), "mse": v ** 2})
+            dd = tmp_path / "out" / part / f"E13a_s{s}"
+            dd.mkdir(parents=True)
+            pd.DataFrame(rows).to_csv(dd / f"ext_sets_all{tag}.csv", index=False)
+    xtab.main(["--out-root", str(tmp_path / "out"), "--table", str(tmp_path / "t")])
+    t = pd.read_csv(tmp_path / "t" / "external_paperB.csv")
+    x = t[(t["rule"] == "sharp") & (t["source"] == "soop") & (t["estimator"] == "tabpfn/x")].iloc[0]
+    assert x["diff_mean"] == pytest.approx(0.05, abs=0.002) and x["where"] == "above zero" and x["n_seeds"] == 3
+    n = t[(t["rule"] == "sharp") & (t["estimator"] == "pfn_airport/in_context")]
+    assert len(n) == 3 and (n["n_seeds"] == 1).all()                   # networks: seed 0, paired on seed 0
+    o = t[(t["rule"] == "linear") & (t["estimator"] == "tabpfn/oracle")]
+    assert len(o) == 3 and (o["n_deficits"] == 16).all()
+    assert t.iloc[0]["source"] == "soop" and t.iloc[0]["rule"] == "sharp"   # SOOP first
