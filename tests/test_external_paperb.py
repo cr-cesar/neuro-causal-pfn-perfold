@@ -288,3 +288,78 @@ def test_read_table_script(tmp_path):
     o = t[(t["rule"] == "linear") & (t["estimator"] == "tabpfn/oracle")]
     assert len(o) == 3 and (o["n_deficits"] == 16).all()
     assert t.iloc[0]["source"] == "soop" and t.iloc[0]["rule"] == "sharp"   # SOOP first
+
+
+PLUGIN = '''
+import numpy as np
+
+
+def make_cate(arg=None):
+    """TEST-ONLY in-context CATE estimator: difference of arm means plus a slope on the first latent."""
+    slope = float(arg) if arg else 0.2
+    def fn(Xtr, W, Y, Xte):
+        d = float(np.mean(Y[W == 1]) - np.mean(Y[W == 0])) if (W == 1).any() and (W == 0).any() else 0.0
+        return d + slope * np.tanh(Xte[:, 0]), np.zeros(len(Xte))
+    return fn
+
+
+def make_base(arg=None):
+    """TEST-ONLY base model: a small random forest classifier and its regressor twin."""
+    from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+    return {"classifier": lambda: RandomForestClassifier(n_estimators=20, random_state=0),
+            "regressor": lambda: RandomForestRegressor(n_estimators=20, random_state=0)}
+
+
+def make_nothing(arg=None):
+    return 42
+'''
+
+
+@pytest.fixture
+def plugin(tmp_path, monkeypatch):
+    from neurocausalpfn.prior import giles_replica as gr
+    (tmp_path / "pb_plugin_test.py").write_text(PLUGIN)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(gr, "ESTIMATORS", {})
+    monkeypatch.setattr(gr, "CLASSIFIERS", {})
+    return "pb_plugin_test"
+
+
+def test_estimator_hook_plugins_in_the_external_read(tmp_path, monkeypatch, plugin):
+    """A plug-in CATE estimator (in-context) and a plug-in base model (S/T/X/DR apply) by name, without any
+    change to ncpfold.external."""
+    kw, _ = driver_inputs(tmp_path, monkeypatch)
+    out = tmp_path / "o"
+    ext.run(out=str(out), panel=[], only_panel=False, dr=True, learners=["one", "two", "x"],
+            dr_bases=["xgb_like"], estimators=[f"cf_like={plugin}:make_cate:0.3", f"xgb_like={plugin}:make_base"],
+            **kw)
+    long = pd.read_csv(out / "ext_sets_all.csv")
+    est = set(zip(long["classifier"], long["learner"]))
+    assert ("cf_like", "in_context") in est
+    assert {("xgb_like", "one"), ("xgb_like", "two"), ("xgb_like", "x"), ("xgb_like", "dr")} <= est
+    rec = json.load(open(out / "score_choices.json"))
+    forms = {r["name"]: r["form"] for r in rec["estimator_kinds"]}
+    assert forms == {"cf_like": "in-context", "xgb_like": "base model + regressor"}
+
+
+def test_estimator_hook_kinds_and_refusals(tmp_path, monkeypatch, plugin):
+    from ncpfold import estimator_hook as eh
+    from neurocausalpfn.prior import giles_replica as gr
+    monkeypatch.setattr(eh, "KINDS", dict(eh.KINDS))
+    import importlib
+    mod = importlib.import_module(plugin)
+    eh.register_kind("cf", mod.make_cate)
+    names, recs = eh.register(["cf", "cf2=cf:0.5"])
+    assert names == ["cf", "cf2"] and set(gr.ESTIMATORS) >= {"cf", "cf2"}
+    with pytest.raises(SystemExit, match="needs a name"):
+        eh.register([f"{plugin}:make_cate"])
+    with pytest.raises(SystemExit, match="cannot load"):
+        eh.register(["x=no_such_module_pb:make"])
+    with pytest.raises(SystemExit, match="not an estimator"):
+        eh.register([f"n={plugin}:make_nothing"])
+    with pytest.raises(SystemExit, match="given twice"):
+        eh.register(["cf", "cf"])
+    with pytest.raises(SystemExit, match="given twice"):
+        eh.register([f"extra_trees={plugin}:make_base"])
+    with pytest.raises(ValueError):
+        eh.register_kind("a:b", mod.make_cate)

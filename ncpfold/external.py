@@ -72,9 +72,12 @@ is byte-identical to before:
 - ``--learners {one,two,dr,x} ...``, ``--dr-bases B ...`` and ``--representation-term [REG]``: the X-learner, the
   DR-learner on any base with a regressor twin and the representation term M-e (``score.estimator_setup``).
   ``--panel`` with no member scores logistic regression and ExtraTrees alone (CPU).
-- ``--estimators E ...`` (``--only-estimators``): in-context estimators, scored by a forward pass: a trained
-  Neuro-CausalPFN checkpoint (``pfn.pt``; several as ``NAME=path/pfn.pt``, scored as ``pfn_NAME``) or
-  ``causalpfn``. A checkpoint trained on one encoder-seed's latents belongs with that seed's read.
+- ``--estimators E ...`` (``--only-estimators``): estimators by name, through the generic hook
+  ``ncpfold.estimator_hook``: a trained Neuro-CausalPFN checkpoint (``pfn.pt``; several as ``NAME=path/pfn.pt``,
+  scored as ``pfn_NAME``; forward pass), ``causalpfn``, a kind registered with ``estimator_hook.register_kind``,
+  or a plug-in ``NAME=module:attr[:ARG]`` whose factory returns either an in-context CATE estimator or a base
+  model (classifier [+ regressor]) that the S/T/X/DR learners use. A checkpoint trained on one encoder-seed's
+  latents belongs with that seed's read.
 - ``--rule R``: the trial rule of ``trial_rules`` (e.g. ``coverage_s4``, the linear rule; ``null``), as
   ``score --rule``: same enrolment, the rule's true effect and common random numbers, indexed by the training
   map's row, so a training slice draws what the validation read draws. The coverage rules read coverage labels
@@ -770,42 +773,22 @@ def set_table_all(preds_by_split: Dict[str, "object"], pool) -> "object":
 
 
 def register_estimators(estimators: Sequence[str]) -> List[str]:
-    """In-context estimators scored by a forward pass, registered in the replica: ``causalpfn``, a trained
-    Neuro-CausalPFN checkpoint ``path/pfn.pt`` (scored as ``pfn``, as ``score --estimators``) or several as
-    ``NAME=path/pfn.pt`` (scored as ``pfn_NAME``). Returns the classifier names."""
-    from neurocausalpfn.prior import giles_replica as gr
+    """Register the ``--estimators`` entries in the replica through the generic hook (``ncpfold.estimator_hook``:
+    ``causalpfn``, a trained Neuro-CausalPFN ``path/pfn.pt`` or ``NAME=path/pfn.pt``, a registered kind, or a
+    plug-in ``NAME=module:attr``). Returns the classifier names; the records go to ``score_choices.json``."""
+    from .estimator_hook import register
 
-    names: List[str] = []
-    plain = [e for e in estimators if e.endswith(".pt") and "=" not in e]
-    if len(plain) > 1:
-        sys.exit("several checkpoints: name each one as NAME=path/pfn.pt")
-    for e in estimators:
-        if e == "causalpfn":
-            from neurocausalpfn.pfn.estimator import CausalPFNEstimator
-            gr.register_estimator("causalpfn", CausalPFNEstimator()); names.append("causalpfn")
-            continue
-        name, _, path = e.rpartition("=") if "=" in e else ("", "", e)
-        if not path.endswith(".pt"):
-            sys.exit(f"unknown estimator {e!r}: give causalpfn, path/pfn.pt or NAME=path/pfn.pt")
-        if not os.path.isfile(path):
-            sys.exit(f"no checkpoint at {path}")
-        cname = f"pfn_{name}" if name else "pfn"
-        if cname in names:
-            sys.exit(f"estimator name {cname} given twice")
-        from neurocausalpfn.pfn.estimator import PFNEstimator
-        gr.register_estimator(cname, PFNEstimator(path))
-        names.append(cname)
-        print(f"{cname}: checkpoint {os.path.basename(os.path.dirname(path))}/{os.path.basename(path)}, "
-              f"md5 {_file_md5(path)[:12]}", flush=True)
+    names, records = register(estimators)
+    _ESTIMATOR_RECORDS[:] = records
     return names
 
 
+_ESTIMATOR_RECORDS: List[Dict] = []
+
+
 def _file_md5(path: str) -> str:
-    h = hashlib.md5()
-    with open(path, "rb") as f:
-        for blk in iter(lambda: f.read(1 << 20), b""):
-            h.update(blk)
-    return h.hexdigest()
+    from .estimator_hook import file_md5
+    return file_md5(path)
 
 
 def rule_options(rule: Optional[str]):
@@ -1015,6 +998,7 @@ def run(rep_dir: str, pool_tsv: str, data_dir: str, atlas_dir: str, fold_table_c
             est_record["rule"] = rule
         if est_names:
             est_record["estimators"] = est_names
+            est_record["estimator_kinds"] = list(_ESTIMATOR_RECORDS)
     else:
         classifiers = list(panel) if only_panel else ["logistic_regression", "extra_trees"] + list(panel)
         if panel:
@@ -1139,8 +1123,9 @@ def main(argv=None):
                     help="Paper B: a trial rule of trial_rules (coverage_s4 = the linear rule, null, ...); "
                          "ideal scenario only; outputs get +<rule>")
     ap.add_argument("--estimators", nargs="*", default=[],
-                    help="Paper B: in-context estimators scored by a forward pass: path/pfn.pt (as pfn), "
-                         "NAME=path/pfn.pt (as pfn_NAME; several), or causalpfn")
+                    help="Paper B: estimators by name (ncpfold.estimator_hook): path/pfn.pt (as pfn), "
+                         "NAME=path/pfn.pt (as pfn_NAME; several), causalpfn, a registered KIND[:ARG], or a "
+                         "plug-in NAME=module:attr[:ARG]")
     ap.add_argument("--only-estimators", action="store_true",
                     help="with --estimators: no logistic regression / extra trees")
     a = ap.parse_args(argv)
