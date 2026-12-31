@@ -158,7 +158,8 @@ def estimator_setup(classifiers: List[str], panel: Sequence[str], only_panel: bo
     need = sorted(set(dr_set) | set(x_set) | set(oracle))
     builtin = [n for n in need if n in gr.BUILTIN_REGRESSORS]
     twins = [n for n in need if n in pn.REGRESSOR_TWINS]
-    other = [n for n in need if n not in builtin and n not in twins]
+    # a twin already in the replica (a base model registered through ncpfold.estimator_hook) is used as it is
+    other = [n for n in need if n not in builtin and n not in twins and n not in gr.REGRESSORS]
     if other:
         sys.exit(f"no regressor twin for {other} (X-learner, DR-learner or representation term); "
                  f"twins exist for {sorted(set(gr.BUILTIN_REGRESSORS) | set(pn.REGRESSOR_TWINS))}")

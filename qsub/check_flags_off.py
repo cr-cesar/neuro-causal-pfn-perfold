@@ -7,7 +7,8 @@ Synthetic mode (no data): builds a synthetic cohort and representation once (the
 checkout scores it in its own process (PYTHONPATH = that checkout) under several flag-off configurations:
 the default test read, --save-predictions with the DR-learner (a test-only random forest as classifier and
 regressor, the legacy rule: every classifier with a registered regressor), the validation read and a
-validation redraw with a training subset. Every output file is compared by md5 (gzip files by their
+validation redraw with a training subset, and the external read (Paper A's settings with a test-only
+classifier; logistic regression and ExtraTrees alone). Every output file is compared by md5 (gzip files by their
 decompressed bytes: the gzip header carries a time stamp).
 
 Real mode: ``--cli ARGS...`` runs ``python -m ncpfold.score ARGS --out-root <work>/<old|new>`` with each checkout
@@ -24,7 +25,7 @@ import subprocess
 import sys
 import tempfile
 
-CONFIGS = ("default", "preds_dr", "validation", "validation_redraw")
+CONFIGS = ("default", "preds_dr", "validation", "validation_redraw", "external_panel_dr", "external_lr_et")
 
 
 def _child(work, which, cfg):
@@ -40,6 +41,28 @@ def _child(work, which, cfg):
     pairs = {1: gr.RoiPair(m, [10, 5], ["1", "0"], ([5.0, 14.0], [5.0, 14.0], [5.0, 14.0]))}
     score.gr.load_atlas_pairs = lambda atlas_dir, modality: pairs
     out = os.path.join(work, which, cfg)
+    if cfg.startswith("external"):
+        # the external read (31 Dec 2026): the inputs of tests/test_external_paperb.driver_inputs, built in one
+        # folder shared by both checkouts, with the stand-in encoder and fake labels patched into this
+        # checkout's ncpfold.external
+        import importlib.util
+
+        import pytest
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        spec = importlib.util.spec_from_file_location("_xpb", os.path.join(here, "tests", "test_external_paperb.py"))
+        xpb = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(xpb)
+        from pathlib import Path
+
+        from ncpfold import external as ext
+        kw, _ = xpb.driver_inputs(Path(work) / "ext_in", pytest.MonkeyPatch())
+        if cfg == "external_panel_dr":
+            gr.register_classifier("sk_test", lambda: RandomForestClassifier(n_estimators=30, random_state=0))
+            gr.register_regressor("sk_test", lambda: RandomForestRegressor(n_estimators=30, random_state=0))
+            ext.run(out=out, panel=["sk_test"], only_panel=True, dr=True, **kw)
+        else:
+            ext.run(out=out, panel=[], only_panel=False, dr=False, **kw)
+        return
     if cfg in ("default", "preds_dr"):
         score.cached_labels = lambda *a, **k: inp["labels"]
         kw = {}
@@ -73,6 +96,12 @@ def _digests(root):
                 b = f.read()
             if fn.endswith(".gz"):
                 b = gzip.decompress(b)
+            elif fn.endswith(".npz"):                  # zip entries carry a time stamp: compare the arrays
+                import io
+
+                import numpy as np
+                with np.load(io.BytesIO(b), allow_pickle=False) as z:
+                    b = b"".join(k.encode() + str(z[k].dtype).encode() + z[k].tobytes() for k in sorted(z.files))
             out[os.path.relpath(p, root).replace(os.sep, "/")] = hashlib.md5(b).hexdigest()
     return out
 
