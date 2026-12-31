@@ -12,6 +12,18 @@ DEF = ["hearing", "language", "mood"]
 FOLDS = 2
 
 
+def _root_table(root, path, shift=0.0):
+    rows = []
+    for rule in hs.RULES:
+        files, _ = hs.run_files(root, rule)
+        d, _ = hs.dc.read_predictions(files)
+        rc = hs.root_counts(d)
+        rows.append(dict(rule=rule, name=hs.NAME[rule], R_mean=rc["root_R"] + shift, S_mean=rc["root_S"],
+                         O_mean=rc["root_O"]))
+    pd.DataFrame(rows).to_csv(path, index=False)
+    return path
+
+
 def _tree(root, perturb_results=False, drop_image_in=None, noise_one=0.5):
     rng = np.random.default_rng(7)
     files = {(sp, s, dn): [f"img{i:03d}.nii.gz" for i in rng.choice(80, 12, replace=False)]
@@ -61,26 +73,30 @@ def _tree(root, perturb_results=False, drop_image_in=None, noise_one=0.5):
 def small_design(monkeypatch):
     monkeypatch.setattr(hs, "N_DEFICITS", len(DEF))
     monkeypatch.setattr(hs, "N_FOLDS", FOLDS)
+    monkeypatch.setattr(hs, "POSTED_SHARP", {})      # the posted 30 Dec values belong to the real runs
 
 
 def test_recount_runs_and_its_parts_agree(tmp_path, capsys):
     pt = _tree(str(tmp_path / "h2"))
+    rt = _root_table(str(tmp_path / "h2"), str(tmp_path / "h2_rules.csv"))
     out = str(tmp_path / "out")
-    hs.main(["--root", str(tmp_path / "h2"), "--out", out, "--patients", pt, "--boot", "200"])
+    hs.main(["--root", str(tmp_path / "h2"), "--out", out, "--patients", pt, "--root-table", rt, "--boot", "200"])
     assert "checks passed: 36 prediction files" in capsys.readouterr().out
     ab = pd.read_csv(os.path.join(out, "h2_squares_absolute.csv"), keep_default_na=False)
     c = pd.read_csv(os.path.join(out, "h2_squares_counts.csv"), keep_default_na=False)
     bt = pd.read_csv(os.path.join(out, "h2_squares_by_trial.csv"), keep_default_na=False)
     # "null" is a rule name here, not a missing value
     assert list(c["rule"]) == hs.RULES and (c["trials"] == 2 * len(DEF)).all()
-    assert set(c["verdict_description_first"]) <= {"representation larger", "outcomes larger", "no difference shown"}
+    assert set(c["verdict_representation_first"]) <= {"representation larger", "outcomes larger", "no difference shown",
+                                                      "not read"}
+    assert c.set_index("rule").loc["null", "verdict_representation_first"] == "not read"
     for rule, g in ab.groupby("rule"):
         v = g.set_index("term")["value"]
         assert v["outcomes"] == pytest.approx(v["mse_tabpfn:one"] - v["representation"], abs=1e-12)
         assert v["leftover"] == pytest.approx(v["outcomes"] - v["distance"], abs=1e-12)
         assert v["gap_squares"] == pytest.approx(v["representation"] - v["outcomes"], abs=1e-12)
     n = bt.groupby("rule").apply(lambda x: int((x["outcomes"] > x["representation"]).sum()))
-    assert (n.reindex(c["rule"]).to_numpy() == c["trials_outcomes_larger_squares"].to_numpy()).all()
+    assert (n.reindex(c["rule"]).to_numpy() == c["trials_outcomes_larger_squares_representation_first"].to_numpy()).all()
     assert "filename" not in bt.columns and "filename" not in ab.columns
     assert os.path.exists(os.path.join(out, "provenance_h2_squares.json"))
 
@@ -117,7 +133,9 @@ def test_checks_refuse_rules_with_different_images(tmp_path, capsys):
 
 def test_check_only_prints_no_values(tmp_path, capsys):
     pt = _tree(str(tmp_path / "h2"))
-    hs.main(["--root", str(tmp_path / "h2"), "--out", str(tmp_path / "o"), "--patients", pt, "--check-only"])
+    rt = _root_table(str(tmp_path / "h2"), str(tmp_path / "h2_rules.csv"))
+    hs.main(["--root", str(tmp_path / "h2"), "--out", str(tmp_path / "o"), "--patients", pt, "--root-table", rt,
+             "--check-only"])
     out = capsys.readouterr().out
     assert out.startswith("checks passed") and not os.path.exists(tmp_path / "o")
 
@@ -126,3 +144,30 @@ def test_verdict_needs_both_bootstraps():
     assert hs.verdict(0.01, 0.2, 0.02, 0.3) == "representation larger"
     assert hs.verdict(-0.2, -0.01, -0.3, -0.02) == "outcomes larger"
     assert hs.verdict(0.01, 0.2, -0.01, 0.3) == "no difference shown"
+
+
+def test_checks_refuse_a_pooled_root_that_does_not_reproduce_the_30_dec_reading(tmp_path, capsys):
+    pt = _tree(str(tmp_path / "h2"))
+    rt = _root_table(str(tmp_path / "h2"), str(tmp_path / "h2_rules.csv"), shift=1e-6)
+    with pytest.raises(SystemExit) as e:
+        hs.main(["--root", str(tmp_path / "h2"), "--out", str(tmp_path / "o"), "--patients", pt, "--root-table", rt,
+                 "--check-only"])
+    assert e.value.code == 1 and "does not reproduce the 30 Dec table" in capsys.readouterr().out
+
+
+def test_checks_refuse_a_sharp_rule_that_does_not_round_to_the_posted_values(tmp_path, capsys, monkeypatch):
+    pt = _tree(str(tmp_path / "h2"))
+    rt = _root_table(str(tmp_path / "h2"), str(tmp_path / "h2_rules.csv"))
+    monkeypatch.setattr(hs, "POSTED_SHARP", {"R": 0.2276, "O": 0.0281, "S": 0.2556})
+    with pytest.raises(SystemExit):
+        hs.main(["--root", str(tmp_path / "h2"), "--out", str(tmp_path / "o"), "--patients", pt, "--root-table", rt,
+                 "--check-only"])
+    assert "does not round to the value posted on 30 Dec" in capsys.readouterr().out
+
+
+def test_checks_refuse_a_missing_30_dec_table(tmp_path, capsys):
+    pt = _tree(str(tmp_path / "h2"))
+    with pytest.raises(SystemExit):
+        hs.main(["--root", str(tmp_path / "h2"), "--out", str(tmp_path / "o"), "--patients", pt, "--root-table",
+                 str(tmp_path / "none.csv"), "--check-only"])
+    assert "table is missing" in capsys.readouterr().out

@@ -1,6 +1,6 @@
 """Paper B, H2 counted in squares (31 Dec 2026): a second reading of the 18 stored H2 runs.
 
-    python -m ncpfold.h2_squares [--root R] [--out O] [--patients T] [--boot B] [--check-only]
+    python -m ncpfold.h2_squares [--root R] [--out O] [--patients T] [--root-table H] [--boot B] [--check-only]
 
 H2 was read on 30 Dec by a rule fixed in advance (pb_h2_read_30dec.py: per trial, the root effect errors of TabPFN-3.5
 as S-learner, S, and of TabPFN's regressor fitted to the true effects, R; outcomes = S - R). That reading stands. This
@@ -20,17 +20,21 @@ module reads the same runs again in squares, by the rule posted on BOARD 2 befor
   subtraction (S - R > R, per trial on the mean over folds and seeds of the root errors), from the same files.
 - Wording only, no pass mark: per rule, "representation larger" if the gap's interval lies above zero in both
   bootstraps, "outcomes larger" if below zero in both, else "no difference shown". No verdict is drawn for the null
-  rule's shares (no effect to share); its absolute values are the floors.
+  rule (no effect to share): its wording reads "not read"; its absolute values are the floors.
 - The order of counting (BOARD 2, 31 Dec, amendment before any number was opened): in squares the split depends on
   which part is counted first. These runs hold two of the four fits a trial needs for the three parts (the
   description alone, outcomes alone, the two together): the S-learner and the fit to the true effects on the 50
   latent variables, not the two on the trial's true coverages. So every part, count and wording here is "with the
-  description counted first" (the column verdict_description_first), and no conclusion that one part is larger rests
-  on it alone; the three parts need the scoring proposed on the Board.
+  representation (the description) counted first" (columns verdict_representation_first and
+  trials_outcomes_larger_squares_representation_first), and no conclusion that one part is larger rests on it alone;
+  the three parts need the scoring proposed on the Board.
 - Checks first (``--check-only`` stops after them; nothing is printed of the values): 36 prediction files, one per
   rule x seed x split, each run DONE; exactly the estimators tabpfn:one and tabpfn:oracle; 16 deficits x 10 folds per
   split; the same images per (seed, split, deficit, fold) under every rule; the root error recomputed per fold from the
-  predictions equals the stored pehe_paper within 1e-9. Exits 1 if any check fails.
+  predictions equals the stored pehe_paper within 1e-9; and the pooled root errors per rule (R, S and O = S - R, as
+  root_counts pools them from these files) reproduce the 30 Dec reading's table (h2_rules.csv) within 1e-9, and, for
+  the sharp rule, the values posted on BOARD 2 on 30 Dec at 06:26 to their four decimals (R 0.2276, O 0.0281,
+  S 0.2556). Exits 1 if any check fails.
 
 Writes aggregates only (no image names, no per-image values) to --out: h2_squares_absolute.csv, h2_squares_shares.csv,
 h2_squares_counts.csv, h2_squares_by_trial.csv (per trial, no image rows) and provenance_h2_squares.json.
@@ -59,6 +63,7 @@ SPLITS = ["receptor", "genetics"]
 N_DEFICITS, N_FOLDS = 16, 10
 REP, F1 = "tabpfn:oracle", "tabpfn:one"
 ROOT_TOL = 1e-9
+POSTED_SHARP = {"R": 0.2276, "O": 0.0281, "S": 0.2556}   # BOARD 2, 30 Dec, 06:26 (four decimals)
 
 
 def run_files(root: str, rule: str) -> Tuple[List[str], List[str]]:
@@ -129,10 +134,35 @@ def root_counts(d) -> Dict[str, float]:
     O = S - R
     pooled = lambda v: float(v.groupby(level="modality").mean().mean())
     return {"trials_outcomes_larger_root": int((O > R).sum()), "trials_root": int(len(O)),
-            "root_R": pooled(R), "root_O": pooled(O)}
+            "root_R": pooled(R), "root_S": pooled(S), "root_O": pooled(O)}
 
 
-def verdict(lo, hi, plo, phi) -> str:
+def check_reproduction(roots: Dict[str, Dict[str, float]], table: str) -> List[str]:
+    """The pooled root errors per rule reproduce the 30 Dec reading (its table within ROOT_TOL; the sharp rule's
+    posted values to four decimals). Prints nothing of the values."""
+    import pandas as pd
+
+    problems = []
+    if not os.path.exists(table):
+        return [f"the 30 Dec reading's table is missing: {table}"]
+    t = pd.read_csv(table, keep_default_na=False).set_index("rule")
+    for rule, rc in roots.items():
+        if rule not in t.index:
+            problems.append(f"{rule}: not in the 30 Dec table"); continue
+        for k, col in (("root_R", "R_mean"), ("root_S", "S_mean"), ("root_O", "O_mean")):
+            if not abs(rc[k] - float(t.loc[rule, col])) <= ROOT_TOL:
+                problems.append(f"{rule}: pooled {col[0]} does not reproduce the 30 Dec table")
+    if "default" in roots and POSTED_SHARP:
+        rc = roots["default"]
+        for k, v in POSTED_SHARP.items():
+            if round(rc[f"root_{k}"], 4) != v:
+                problems.append(f"default: pooled {k} does not round to the value posted on 30 Dec")
+    return problems
+
+
+def verdict(lo, hi, plo, phi, rule: str = "") -> str:
+    if rule == "null":
+        return "not read"
     if lo > 0 and plo > 0:
         return "representation larger"
     if hi < 0 and phi < 0:
@@ -154,6 +184,8 @@ def main(argv=None):
     ap.add_argument("--out", default=os.path.expanduser("~/Scratch/paperB_31dec/squares/out"))
     ap.add_argument("--patients", default=os.path.expanduser("~/Scratch/g1_rerun/in/export_bcb/fold_table.csv"),
                     help="validation fold table (filename, group): the patients of the patient bootstrap")
+    ap.add_argument("--root-table", default=os.path.expanduser("~/Scratch/paperB_30dec/tables_30dec/h2_rules.csv"),
+                    help="the 30 Dec root-subtraction reading's table, which the pooled root errors must reproduce")
     ap.add_argument("--boot", type=int, default=dc.B_DEFAULT)
     ap.add_argument("--seed", type=int, default=dc.SEED_DEFAULT)
     ap.add_argument("--check-only", action="store_true", help="run the checks, print nothing of the values")
@@ -173,12 +205,16 @@ def main(argv=None):
     keys = {r: image_keys(d) for r, d in data.items()}
     if keys and len({frozenset(k) for k in keys.values()}) != 1:
         problems.append("the rules do not score the same images per (seed, split, deficit, fold)")
+    roots = {r: root_counts(d) for r, d in data.items()}
+    if not problems:
+        problems += check_reproduction(roots, a.root_table)
     if problems:
         print("checks failed:\n  " + "\n  ".join(problems))
         sys.exit(1)
     print(f"checks passed: {len(all_files)} prediction files, {len(RULES)} rules x {len(SEEDS)} seeds x "
           f"{len(SPLITS)} splits; estimators {F1} and {REP}; {N_DEFICITS} deficits x {N_FOLDS} folds; the same images "
-          f"under every rule; root errors equal the stored pehe_paper within {ROOT_TOL:g}")
+          f"under every rule; root errors equal the stored pehe_paper within {ROOT_TOL:g}; the pooled root errors "
+          f"reproduce the 30 Dec reading")
     if a.check_only:
         return
 
@@ -192,10 +228,11 @@ def main(argv=None):
         ok = bt[["outcomes", "representation"]].notna().all(axis=1)
         g = ab.set_index("term").loc["gap_squares"]
         counts.append(dict(rule=rule, name=NAME[rule], trials=int(ok.sum()),
-                           trials_outcomes_larger_squares=int((bt.loc[ok, "outcomes"] > bt.loc[ok, "representation"])
-                                                              .sum()),
-                           **root_counts(data[rule]),
-                           verdict_description_first=verdict(g["lo"], g["hi"], g["lo_patients"], g["hi_patients"]),
+                           trials_outcomes_larger_squares_representation_first=int(
+                               (bt.loc[ok, "outcomes"] > bt.loc[ok, "representation"]).sum()),
+                           **roots[rule],
+                           verdict_representation_first=verdict(g["lo"], g["hi"], g["lo_patients"], g["hi_patients"],
+                                                                rule),
                            patients=info["n_patients"], blanked=info["trials_blanked"]))
     os.makedirs(a.out, exist_ok=True)
     keep = ["rule", "modality", "deficit", "n_images", "n_seeds", "no_effect", "representation", "outcomes",
@@ -210,7 +247,7 @@ def main(argv=None):
     prov = dict(stage="h2_squares", commit=commit, code_md5={"h2_squares.py": _md5(os.path.abspath(__file__)),
                                                              "decomposition.py": _md5(dc.__file__)},
                 inputs={os.path.relpath(os.path.abspath(f), common).replace(os.sep, "/"): _md5(f) for f in all_files},
-                patients_table_md5=_md5(a.patients), boot=a.boot, seed=a.seed, level=dc.LEVEL,
+                patients_table_md5=_md5(a.patients), root_table_md5=_md5(a.root_table), boot=a.boot, seed=a.seed, level=dc.LEVEL,
                 numpy=np.__version__, pandas=pd.__version__,
                 note="second reading of the 18 H2 runs in squares; the 30 Dec root-subtraction reading stands")
     with open(os.path.join(a.out, "provenance_h2_squares.json"), "w") as f:
