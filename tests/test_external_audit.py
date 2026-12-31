@@ -11,6 +11,7 @@ latents come from an earlier read (``--latents-from``). Each library test is ski
 installed; Myriad NG's effest venv has them all.
 """
 import functools
+import shutil
 import importlib.util
 import json
 import os
@@ -302,3 +303,63 @@ def test_latents_from_runs_without_torch(tmp_path, monkeypatch):
     assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-4000:]
     assert "NO TORCH OK" in r.stdout
     assert (tmp_path / "notorch" / "receptor+coverage_s4" / "replica_results.csv").exists()
+
+
+# ----------------------------------------------------------------------------------------- points 4 and 7
+def test_resume_refuses_other_choices(tmp_path, monkeypatch):
+    """A split already scored into --out is reused only with the same choices (audit point 7)."""
+    kw, _log = driver_inputs(tmp_path, monkeypatch)
+    out = tmp_path / "pb"
+    one = dict(panel=[], only_panel=False, dr=False, modalities=["receptor"], **kw)
+    ext.run(out=str(out), learners=["one"], **one)
+    choices = json.load(open(out / "score_choices.json"))
+    assert choices["learners"] == ["one"] and choices["classifiers"] == ["logistic_regression", "extra_trees"]
+    assert choices["scenario"] == "ideal" and choices["deficits"] == [1] and choices["dr_seed"] == 0
+    before = (out / "receptor" / "replica_predictions.csv.gz").read_bytes()
+    ext.run(out=str(out), learners=["one"], **one)                     # same choices: reused
+    assert (out / "receptor" / "replica_predictions.csv.gz").read_bytes() == before
+    with pytest.raises(SystemExit, match="already scored with other choices.*learners"):
+        ext.run(out=str(out), learners=["one", "two"], **one)
+    with pytest.raises(SystemExit, match="already scored with other choices.*dr_seed"):
+        ext.run(out=str(out), learners=["one"], dr_seed=3, **one)
+    assert json.load(open(out / "score_choices.json")) == choices      # not rewritten by a refused run
+    with pytest.raises(SystemExit, match="already scored with Paper B's options"):
+        ext.run(out=str(out), **one)                                    # Paper A's settings into a Paper B folder
+    legacy = tmp_path / "legacy"
+    ext.run(out=str(legacy), **one)
+    ext.run(out=str(legacy), **one)                                     # Paper A's resume: unchanged
+    with pytest.raises(SystemExit, match="without Paper B's options"):
+        ext.run(out=str(legacy), learners=["one"], **one)
+    ext.run(out=str(out), learners=["one", "two"], rule="coverage_s4", **one)   # another tag: its own folder
+
+
+@pytest.mark.skipif(os.name == "nt" or not all(shutil.which(c) for c in ("bash", "sha256sum")),
+                    reason="needs bash and GNU coreutils (Linux)")
+def test_copy_inputs_checks_paper_a_files(tmp_path):
+    """qsub/paperB_external/copy_inputs.sh copies Paper A's inputs once, by sha256, and the jobs' check fails on
+    any change to a copy (audit point 4)."""
+    script = REPO / "qsub" / "paperB_external" / "copy_inputs.sh"
+    pa, pb = tmp_path / "PA", tmp_path / "PB"
+    (pa / "labels").mkdir(parents=True)
+    (pa / "external_pool.tsv").write_text("pool\n")
+    for m in ("receptor", "genetics"):
+        (pa / "labels" / f"labels_{m}_dev_a.csv").write_text(f"x,{m}\n")
+    for s in range(3):
+        d = pa / "score_ext" / f"E13a_myr_s{s}" / "latents"
+        d.mkdir(parents=True)
+        for k in range(10):
+            (d / f"fold{k}.npz").write_text(f"{s}{k}\n")
+    run = lambda *a: subprocess.run(["bash", str(script), *a], capture_output=True, text=True)
+    r = run(str(pa), str(pb))
+    assert r.returncode == 0 and "33 files" in r.stdout, r.stdout + r.stderr
+    c = pb / "inputs" / "paperA_ext_27dec"
+    assert (c / "score_ext" / "E13a_myr_s2" / "latents" / "fold9.npz").read_text() == "29\n"
+    assert not os.access(c / "external_pool.tsv", os.W_OK)
+    assert (pb / "labels" / "labels_receptor_dev_a.csv").read_text() == "x,receptor\n"
+    assert run("--check", str(pb)).returncode == 0
+    f = c / "score_ext" / "E13a_myr_s1" / "latents" / "fold3.npz"
+    os.chmod(f, 0o600)
+    f.write_text("changed\n")
+    assert run("--check", str(pb)).returncode != 0
+    (pa / "score_ext" / "E13a_myr_s0" / "latents" / "fold4.npz").unlink()
+    assert run(str(pa), str(tmp_path / "PB2")).returncode != 0            # 29 of 30 folds: refused

@@ -1115,9 +1115,31 @@ def run(rep_dir: str, pool_tsv: str, data_dir: str, atlas_dir: str, fold_table_c
         print(f"site and age appended ({sa_record['extra_columns']} columns): {sa_record['n_with_age']} external "
               f"maps with an age, {sa_record['n_missing_age']} without", flush=True)
     tag += rtag
+    # resuming into the same --out (audit of 31 Dec, point 7): a split already scored is reused only when it was
+    # scored with the same choices; otherwise stop, rather than pair old predictions with new choices
+    choices_path = os.path.join(out, f"score_choices{tag}.json")
+    done = [m for m in modalities
+            if all(os.path.exists(os.path.join(out, m + tag, fn))
+                   for fn in ("replica_results.csv", "replica_predictions.csv.gz"))]
     if paper_b:
-        with open(os.path.join(out, f"score_choices{tag}.json"), "w") as f:
+        est_record.update({"classifiers": list(classifiers), "scenario": scenario_name, "dr_folds": int(dr_folds),
+                           "dr_seed": int(dr_seed),
+                           "deficits": None if deficits is None else [int(d) for d in deficits]})
+        if done:
+            if not os.path.exists(choices_path):
+                sys.exit(f"{out}: {', '.join(done)} already scored without Paper B's options; give another --out")
+            with open(choices_path) as f:
+                stored = json.load(f)
+            if stored != json.loads(json.dumps(est_record, default=str)):
+                diff = sorted(k for k in set(stored) | set(est_record)
+                              if stored.get(k) != json.loads(json.dumps(est_record.get(k), default=str)))
+                sys.exit(f"{out}: {', '.join(done)} already scored with other choices ({', '.join(diff)} differ "
+                         f"from {os.path.basename(choices_path)}); give another --out")
+        with open(choices_path, "w") as f:
             json.dump(est_record, f, indent=1, default=str)
+    elif done and os.path.exists(choices_path):
+        sys.exit(f"{out}: {', '.join(done)} already scored with Paper B's options ({os.path.basename(choices_path)}); "
+                 f"give another --out")
     preds_by_split = {}
     for modality in modalities:
         sdir = os.path.join(out, modality + tag)
