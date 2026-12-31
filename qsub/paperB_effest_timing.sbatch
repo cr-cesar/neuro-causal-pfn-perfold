@@ -2,14 +2,14 @@
 # Paper B's further estimators (30 Dec 2026): seconds per fit on SYNTHETIC trials of the validation sizes, one short
 # CPU job, so the processor-hours can be estimated before any score. Reads no image and writes only timings (the
 # sizes come from the n_train column of an earlier validation results file). Usage:
-#   sbatch --export=ALL,SRC=<checkout with ncpfold and neuro-causal-pfn> paperB_effest_timing.sbatch
+#   sbatch --output=$HOME/Scratch/paperB_effest_30dec/logs/%x-%j.out --export=ALL,SRC=<checkout with ncpfold and
+#          neuro-causal-pfn> paperB_effest_timing.sbatch
 #SBATCH --partition=myriad
 #SBATCH --qos=highcpu48h
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=32G
 #SBATCH --time=6:00:00
 #SBATCH --job-name=pbe-timing
-#SBATCH --output=/home/ucabcrc/Scratch/paperB_effest_30dec/logs/%x-%j.out
 set -uo pipefail
 umask 077
 P=$HOME/Scratch/paperB_effest_30dec; SRC=${SRC:-$P/code}; O=$P/timing; mkdir -p $O
