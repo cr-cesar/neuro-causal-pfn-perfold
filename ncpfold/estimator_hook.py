@@ -6,6 +6,10 @@ the same process (``register_kind``) or name a factory in any importable module 
 An ``--estimators`` entry is one of:
 
     causalpfn                       the off-the-shelf CausalPFN, fixed weights (built-in kind ``causalpfn``)
+    causal_forest | bcf             Paper B's further estimators (``ncpfold.effect_estimators``, fixed settings):
+    xgb_tuned | lr_tuned            the causal forest and the Bayesian causal forest (in-context), XGBoost and
+                                    logistic regression tuned inside the fitting patients (base models with a
+                                    regressor twin: S-, T-, X- and DR-learners; ``--dr-bases xgb_tuned lr_tuned``)
     path/pfn.pt | NAME=path/pfn.pt  a trained Neuro-CausalPFN checkpoint, forward pass (built-in kind ``pfn``);
                                     scored as ``pfn`` / ``pfn_NAME``, as ``score --estimators`` names it
     KIND[:ARG] | NAME=KIND[:ARG]    a kind registered with ``register_kind(KIND, factory)``
@@ -57,8 +61,31 @@ def _pfn(arg: Optional[str]):
     return PFNEstimator(arg)
 
 
+def _effect_kind(name: str) -> Callable[[Optional[str]], object]:
+    """Paper B's further estimators (``ncpfold.effect_estimators``, settings fixed on 30 Dec 2026) as kinds: the
+    causal forest and the Bayesian causal forest as in-context estimators, the tuned XGBoost and logistic regression
+    as base models with their regressor twins, exactly the objects ``effect_estimators.register`` puts in the
+    replica for ``score --estimators``."""
+    def factory(arg: Optional[str]):
+        from . import effect_estimators as ee
+        if arg:
+            sys.exit(f"--estimators {name}: takes no argument (its settings are fixed in ncpfold.effect_estimators)")
+        ee.check_installed(name)
+        if name == "causal_forest":
+            return ee.CausalForestEstimator(ee.SEED)
+        if name == "bcf":
+            return ee.BCFEstimator(ee.SEED)
+        return {"classifier": lambda: ee.make_classifier(name, None, ee.SEED),
+                "regressor": lambda: ee.make_regressor(name, None, ee.SEED)}
+    return factory
+
+
+EFFECT_KINDS = ("causal_forest", "bcf", "xgb_tuned", "lr_tuned")   # = effect_estimators.NAMES (a test checks)
+
 register_kind("causalpfn", _causalpfn)
 register_kind("pfn", _pfn)
+for _name in EFFECT_KINDS:
+    register_kind(_name, _effect_kind(_name))
 
 
 def file_md5(path: str) -> str:
@@ -105,6 +132,9 @@ def register(entries: Sequence[str]) -> Tuple[List[str], List[Dict]]:
             sys.exit(f"estimator name {name} given twice (or a built-in name)")
         made = factory(arg)
         rec = {"name": name, "kind": kind}
+        if kind in EFFECT_KINDS:
+            from . import effect_estimators as ee
+            rec["settings"] = ee.settings(kind)
         if kind == "pfn":
             rec["checkpoint_md5"] = file_md5(arg)[:12]
             print(f"{name}: checkpoint {os.path.basename(os.path.dirname(arg))}/{os.path.basename(arg)}, "

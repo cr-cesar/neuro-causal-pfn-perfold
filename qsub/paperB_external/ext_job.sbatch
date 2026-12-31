@@ -1,7 +1,8 @@
 #!/bin/bash -l
 # Paper B external read (31 Dec 2026), one job = one (part, encoder seed) on the pooled external set (SOOP,
 # ISLES 2022, ISLES-24). E13a (base, first training) seed S; the UCLH test read's trials; external latents read
-# from Paper A's external read (nothing encoded). Outputs on Myriad only; aggregates in the logs.
+# from Paper A's external read (nothing encoded), through the sha256-checked copies setup.sh made (copy_inputs.sh);
+# Paper A's folder is never named here. Outputs on Myriad only; aggregates in the logs.
 #   sharp_panel  sharp rule: TabPFN-3.5 and TabICLv2 as S, T, X and DR, the representation part (TabPFN-3.5's
 #                regressor given the true effects), predicting no effect                         (GPU)
 #   sharp_lret   sharp rule: logistic regression and ExtraTrees as S, T, X and DR                  (CPU)
@@ -17,7 +18,7 @@
 set -uo pipefail
 umask 077
 PART=$1; S=$2
-H=$HOME/Scratch; P=$H/paperB_31dec/external; PA=$H/paperA_ext_27dec; A=$H/v45_timing/phase1b/allsite
+H=$HOME/Scratch; P=$H/paperB_31dec/external; I=$P/inputs/paperA_ext_27dec; A=$H/v45_timing/phase1b/allsite
 F=$H/v45_timing/out_siena/E13a/E13a/seed$S/folds; O=$P/out/$PART/E13a_s$S
 source $P/code/COMMITS
 module load python/3.11.6/gcc-12.3.0; source ~/venvs_ng/panel/bin/activate
@@ -26,9 +27,10 @@ cd $P/code/neuro-causal-pfn-perfold
 [ "$(git rev-parse --short HEAD)" = "$PERF" ] && [ "$(git -C $P/code/neuro-causal-pfn rev-parse --short HEAD)" = "$CORE" ] \
   && [ -z "$(git status --porcelain)" ] || { echo "commit mismatch"; exit 2; }
 [ -f $O/DONE ] && { echo "$PART s$S already done"; exit 0; }
-COMMON=(--reps $F --pool $PA/external_pool.tsv --data-dir "$A/Full data" --atlas-dir $H/neuro-causal-pfn/data/atlases
+bash qsub/paperB_external/copy_inputs.sh --check $P || exit 2
+COMMON=(--reps $F --pool $I/external_pool.tsv --data-dir "$A/Full data" --atlas-dir $H/neuro-causal-pfn/data/atlases
         --fold-table $A/fold_table_allsite.csv --labels-cache $P/labels --out $O
-        --latents-from $PA/score_ext/E13a_myr_s$S)
+        --latents-from $I/score_ext/E13a_myr_s$S)
 case $PART in
   sharp_panel) X=(--panel tabpfn tabicl --only-panel --learners one two x dr --dr-bases tabpfn tabicl
                   --representation-term tabpfn);;
