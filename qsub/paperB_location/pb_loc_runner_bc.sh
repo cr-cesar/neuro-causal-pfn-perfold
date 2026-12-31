@@ -11,8 +11,9 @@
 # Phase 0: strength 0 with the simulator's propensity (= 0.5, the fixed value) on seed 0 must reproduce the stored
 # 28 Dec values (S, T and DR from the cross run, X from the est run) within 0.0005 per split and deficit; else
 # nothing more runs. The reference is an aggregate table (split, deficit, mean over folds of one/two/dr/x), built on
-# Myriad from the 28 Dec copies (~/Scratch/paperB_31dec/location_ref/loc_phase0_ref.csv) and staged to $IN. Card, flag and stop time as the 30 Dec runners: PAPERB_HAS_CARD set while this runs; it waits
-# for the card (logs at 40 minutes, starts beside a job only after 3 hours); no new scoring after 1 Jan 21:00 London.
+# Myriad from the 28 Dec copies (~/Scratch/paperB_31dec/location_ref/loc_phase0_ref.csv) and staged to $IN. Card, flag and stop time as the 30 Dec runners: PAPERB_HAS_CARD set while this runs; the flag
+# is owner-tagged and the runner never starts beside another job (see "the card" below); no new scoring, phase 0
+# included, after 1 Jan 21:00 London. The reference's sha256 is checked.
 # A failed item is logged and skipped. Prints no patient-level names.
 # Usage: bash pb_loc_runner_bc.sh [--dry-run]   (dry run: checks and lists the queue, scores nothing, no flag)
 set -uo pipefail
@@ -23,6 +24,7 @@ C=$B/code_location_31dec; REF=${REF:-$IN/loc_phase0_ref.csv}
 MAPS="$MY/v45_timing/phase1b/allsite/Full data"; FTA=$MY/v45_timing/phase1b/allsite/fold_table_allsite.csv
 FTV=$MY/g1_rerun/in/export_bcb/fold_table.csv; AT=$MY/neuro-causal-pfn/data/atlases; DEFLAB=$MY/v45_timing/score_val
 FLAG=$B/PAPERB_HAS_CARD; LOG=$P/loc.log; STOP=$(TZ=Europe/London date -d "2027-01-01 21:00:00" +%s)
+REF_SHA256=${REF_SHA256:-dba5790512a12c83ec8b652b20cd6c5ed103182c777c3f7d7cb4be089c051609}
 NEED_CORE=${NEED_CORE:-ae9e929}; NEED_PERF=${NEED_PERF:-e12656c}   # the propensity PRs (core, perfold)
 STRENGTHS=("0.4 location_bias_040" "0.25 location_bias_025" "0.5 location_bias_050" "0.75 location_bias_075" "0 ideal")
 ts(){ TZ=Europe/London date '+%F %T %Z'; }
@@ -48,6 +50,7 @@ for p in "$MAPS" $FTA $FTV $AT/2mm_parcellations $SC/tabpfn_cache; do [ -e "$p" 
 for m in receptor genetics; do ls $DEFLAB/$m/labels/labels_${m}_*.csv > /dev/null 2>&1 || { say "missing: default labels ($m)"; ok=0; }
   done
 [ -s $REF ] || { say "missing: phase-0 reference $REF"; ok=0; }
+[ -s $REF ] && [ "$(sha256sum $REF | cut -c1-64)" != "$REF_SHA256" ] && { say "phase-0 reference: sha256 differs from $REF_SHA256"; ok=0; }
 python -c "import torch, tabpfn, ncpfold.score; from neurocausalpfn.prior import giles_replica as g; assert 'location_bias_040' in g.HEADLINE_SCENARIOS and hasattr(g, 'estimate_propensity'); assert torch.cuda.is_available()" 2>/dev/null \
   || { say "environment: imports, the propensity code or CUDA failed"; ok=0; }
 [ $ok -eq 1 ] || { say "checks failed; nothing runs"; exit 2; }
@@ -62,15 +65,31 @@ QUEUE+=("ideal simulator 1 x,dr" "ideal simulator 2 x,dr")
 say "checks passed | $(hostname) | core $CORE perfold $PERF | $(python -c 'import torch,tabpfn;print("torch",torch.__version__,"tabpfn",tabpfn.__version__)') | phase 0 + ${#QUEUE[@]} scorings"
 if [ $DRY -eq 1 ]; then say "dry run: phase 0 = ideal simulator 0 one,two,x,dr; then: $(printf '%s; ' "${QUEUE[@]}")"; exit 0; fi
 
-# ---- the card ----
-touch $FLAG; trap 'rm -f $FLAG; say "flag removed (runner exit)"' EXIT; say "flag set: Paper A's runner starts nothing new"
-t0=$(date +%s)
+# ---- the card (audit of 31 Dec): the flag is taken atomically with an owner tag (host, PID, start time) and removed
+# only if it is still ours, as the network's launcher does; then the runner waits until no Paper A scoring process
+# (ncpfold.score) exists and no python process is on the card, on checks at least 3 minutes apart (a Paper A job can
+# start on the processor just before the flag). It never starts beside another job and stops waiting at 1 Jan 21:00.
+TAG="paperB location $(hostname -s) pid $$ $(date +%s)"
+ours(){ [ -f "$FLAG" ] && [ "$(cat "$FLAG" 2>/dev/null)" = "$TAG" ]; }
+release(){ if ours; then rm -f "$FLAG"; say "flag removed (runner exit)"; fi; }
+trap 'release' EXIT
+card_busy(){ [ "$(pgrep -u "$(id -u)" -f 'ncpfold[.]score' | wc -l)" -gt 0 ] \
+  || [ "$(nvidia-smi --query-compute-apps=process_name --format=csv,noheader | grep -c -i python)" -gt 0 ]; }
+said=0
+until ( set -C; echo "$TAG" > "$FLAG" ) 2>/dev/null; do
+  [ "$(date +%s)" -gt $STOP ] && { say "1 Jan 21:00 reached while another Paper B job held the card flag; nothing runs"; exit 1; }
+  [ $said = 0 ] && { say "another Paper B job holds the card flag ($(cat "$FLAG" 2>/dev/null)); waiting for it"; said=1; }
+  sleep 60
+done
+say "flag set ($TAG): Paper A's runner starts nothing new"
+t0=$(date +%s); free_since=0
 while :; do
-  busy=$(nvidia-smi --query-compute-apps=used_memory --format=csv,noheader,nounits | awk '$1 > 1000' | wc -l)
-  [ "$busy" -eq 0 ] && { say "card free"; break; }
+  if card_busy; then free_since=0
+  elif [ $free_since -eq 0 ]; then free_since=$(date +%s)
+  elif [ $(( $(date +%s) - free_since )) -ge 180 ]; then say "card free: no Paper A scoring process and no python on the card for 3 minutes"; break; fi
+  [ "$(date +%s)" -gt $STOP ] && { say "1 Jan 21:00 reached while waiting for the card; nothing runs"; exit 1; }
   w=$(( $(date +%s) - t0 ))
-  [ $w -ge 2400 ] && [ ! -f $P/wait40.logged ] && { touch $P/wait40.logged; say "card still in use after 40 minutes; still waiting"; }
-  [ $w -ge 10800 ] && { say "card still in use after 3 hours; starting beside it"; break; }
+  [ $w -ge 2400 ] && [ ! -f $P/wait40.logged ] && { touch $P/wait40.logged; say "card still in use after 40 minutes; still waiting (never starts beside another job)"; }
   sleep 60
 done
 
@@ -92,6 +111,7 @@ item(){  # SCENARIO VERSION SEED LEARNERS
 
 # ---- phase 0: strength 0, simulator propensity (= 0.5), seed 0 reproduces the stored 28 Dec values ----
 if [ ! -f $P/phase0.ok ]; then
+  [ "$(date +%s)" -gt $STOP ] && { say "1 Jan 21:00 reached: phase 0 not started; nothing runs"; exit 1; }
   item ideal simulator 0 one,two,x,dr || { say "phase 0: scoring failed; nothing more runs"; exit 1; }
   python - "$P/loc/ideal/simulator/E13a_s0" "$REF" <<'PY' >> $LOG 2>&1 || { say "phase 0: the stored values are not reproduced; nothing more runs"; exit 1; }
 import glob, sys, pandas as pd
@@ -103,7 +123,9 @@ for m in ("receptor", "genetics"):
     for lrn in ("one", "two", "dr", "x"):
         a = new[new.learner == lrn].groupby("deficit").pehe_paper.mean(); b = ref.loc[m][lrn]
         assert len(a) == 16 and len(b) == 16, (m, lrn, len(a), len(b))
-        mx[lrn] = max(mx.get(lrn, 0.0), float((a - b.reindex(a.index)).abs().max()))
+        d = (a - b.reindex(a.index)).abs()
+        assert not d.isna().any(), (m, lrn, "a deficit is missing or NaN in the new values or the reference")
+        mx[lrn] = max(mx.get(lrn, 0.0), float(d.max()))
 print("phase 0: largest difference from the stored 28 Dec values: " + ", ".join(f"{k} {v:.2e}" for k, v in mx.items()) + "; tolerance 0.0005")
 sys.exit(0 if max(mx.values()) < 0.0005 else 1)
 PY
