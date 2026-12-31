@@ -9,15 +9,17 @@ set -uo pipefail
 : "${CORE:?set CORE}" "${PERFOLD:?set PERFOLD}"
 P=$HOME/Scratch/paperB_effest_30dec; SB=$P/code/neuro-causal-pfn-perfold/qsub/paperB_effest.sbatch
 mkdir -p $P/logs
-# resources per estimator (cpus, memory, time limit), from the timings of 30-31 Dec (PR text); limits ~3x the estimate
+# resources per estimator (cpus, memory, time limit). From the timings of 30-31 Dec on synthetic trials of these sizes
+# (paperB_effest_timing.sbatch): estimated wall per job (one seed, split and rule) causal_forest 1.3 h at 4 threads,
+# bcf 2.3 h at 1 thread, xgb_tuned 1.8 h at 4, lr_tuned 0.2 h at 2, causalpfn 0.3 h at 4; limits about 4x that.
 declare -A RES=(
-  [causal_forest]="--cpus-per-task=16 --mem=32G --time=12:00:00"
-  [bcf]="--cpus-per-task=4 --mem=16G --time=24:00:00"
-  [xgb_tuned]="--cpus-per-task=16 --mem=32G --time=24:00:00"
-  [lr_tuned]="--cpus-per-task=8 --mem=16G --time=6:00:00"
-  [causalpfn]="--cpus-per-task=16 --mem=48G --time=12:00:00"
+  [causal_forest]="--cpus-per-task=4 --mem=16G --time=6:00:00"
+  [bcf]="--cpus-per-task=1 --mem=8G --time=10:00:00"
+  [xgb_tuned]="--cpus-per-task=4 --mem=16G --time=8:00:00"
+  [lr_tuned]="--cpus-per-task=2 --mem=8G --time=2:00:00"
+  [causalpfn]="--cpus-per-task=4 --mem=32G --time=3:00:00"
 )
-CHECK_RES="--cpus-per-task=4 --mem=16G --time=24:00:00"
+CHECK_RES="--cpus-per-task=1 --mem=8G --time=12:00:00"
 n=0
 sub() {  # name resources args...
   local name=$1 res=$2; shift 2
