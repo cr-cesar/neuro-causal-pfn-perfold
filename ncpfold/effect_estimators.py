@@ -33,11 +33,16 @@ names through its own ``--estimators``.
 
 Diagnostics (environment variables, off by default; aggregates only, never an image name):
 ``NCPFOLD_TUNING_LOG=<file>``: one JSON line per tuned fit (model, number of patients, chosen setting).
-``NCPFOLD_BCF_CHAINS=<k>``: run k chains (stochtree's own, each from its own grow-from-root start) per
-Bayesian-causal-forest fit and score the pooled draws;
+``NCPFOLD_BCF_RUNS=<k>``: fit the Bayesian causal forest k times per trial-fold, as k INDEPENDENT runs of the
+main setting: separate fits, each with its own random seed (``seed + j``, j = 0..k-1; run 0 is the main
+scoring's fit) and so its own grow-from-root start and its own chain, then score the pooled draws
+(audit of 31 Dec 2026, point 6: stochtree's own ``num_chains`` starts every chain from one grow-from-root
+run, so chains that agree with one another cannot show slow mixing);
 ``NCPFOLD_BCF_DIAG=<file>``: with k >= 2, one JSON line per fit with split R-hat and effective sample sizes
-of the mean difference in risk over the evaluation images and of each image's difference in risk
-(median and worst over images). Used by the convergence check on a few trials, not by the main scoring.
+across the k runs, of the mean difference in risk over the evaluation images and of each image's difference
+in risk (median and worst over images), and the spread of the k runs' posterior means. Used by the
+convergence check on a few trials, not by the main scoring. (``NCPFOLD_BCF_CHAINS``, stochtree's chains
+from one run, is withdrawn: setting it is an error.)
 """
 from __future__ import annotations
 
@@ -117,7 +122,10 @@ def settings(name: str) -> Dict:
     if name == "causal_forest":
         return dict(CAUSAL_FOREST)
     if name == "bcf":
-        return dict(BCF, num_chains=_bcf_chains())
+        runs = _bcf_runs()
+        if runs == 1:
+            return dict(BCF)
+        return dict(BCF, check_runs=runs, check_seeds=f"random_seed + j, j = 0..{runs - 1}, one independent fit each")
     if name == "xgb_tuned":
         return {"library": "xgboost", "grid": {k: list(v) for k, v in XGB_GRID.items()}, "fixed": dict(XGB_FIXED),
                 "inner_folds": XGB_INNER_FOLDS, "loss": "log loss / squared error", "fallback": dict(XGB_FALLBACK),
@@ -238,9 +246,16 @@ class CausalForestEstimator:
 # --------------------------------------------------------------------------- #
 # Bayesian causal forest
 # --------------------------------------------------------------------------- #
-def _bcf_chains() -> int:
-    v = os.environ.get("NCPFOLD_BCF_CHAINS", "").strip()
-    return int(v) if v else int(BCF["num_chains"])
+def _bcf_runs() -> int:
+    """Independent runs per fit: 1 in the main scoring, k >= 2 in the convergence check."""
+    if os.environ.get("NCPFOLD_BCF_CHAINS", "").strip():
+        raise ValueError("NCPFOLD_BCF_CHAINS (stochtree's chains, all started from one grow-from-root run) is "
+                         "withdrawn (audit of 31 Dec 2026, point 6): set NCPFOLD_BCF_RUNS=<k> for k independent runs")
+    v = os.environ.get("NCPFOLD_BCF_RUNS", "").strip()
+    k = int(v) if v else 1
+    if k < 1:
+        raise ValueError(f"NCPFOLD_BCF_RUNS must be at least 1, got {k}")
+    return k
 
 
 def split_rhat(draws: np.ndarray) -> float:
@@ -262,19 +277,23 @@ def split_rhat(draws: np.ndarray) -> float:
 
 
 def ess(draws: np.ndarray) -> float:
-    """Effective sample size of one quantity over (chains, draws), from the
-    chains' pooled autocorrelation with Geyer's initial positive sequence."""
+    """Effective sample size of one quantity over (chains, draws): the multi-chain
+    estimate of Gelman et al. (BDA3, 11.5, as in Stan), whose autocorrelations
+    rho_t = 1 - (W - mean_acov_t) / var_plus include the between-chain variance, so
+    runs that disagree lower it; summed with Geyer's initial positive sequence."""
     d = np.asarray(draws, dtype=float)
     m, n = d.shape
     if n < 4:
         return float("nan")
-    x = d - d.mean(axis=1, keepdims=True)
-    var = x.var(axis=1).mean()
-    if var <= 0:
+    means = d.mean(axis=1)
+    x = d - means[:, None]
+    w = d.var(axis=1, ddof=1).mean()
+    var_plus = (n - 1) / n * w + (means.var(ddof=1) if m > 1 else 0.0)
+    if var_plus <= 0:
         return float(m * n)
     f = np.fft.rfft(x, n=2 * n, axis=1)
     acov = np.fft.irfft(f * np.conj(f), axis=1)[:, :n] / n
-    rho = acov.mean(axis=0) / var
+    rho = 1.0 - (w - acov.mean(axis=0)) / var_plus
     s, t = 0.0, 1
     while t + 1 < n:
         pair = rho[t] + rho[t + 1]
@@ -290,25 +309,31 @@ class BCFEstimator:
     with a binary outcome and probit link, the known chance 0.5 and the settings of ``BCF``.
     For every kept draw the library returns P(Y = 1 | x, arm) on the probability scale
     (``predict(..., scale="probability")`` = Phi(mu(x) + z tau(x))); rd_hat is the posterior
-    mean over the draws of P(Y = 1 | x, 1) - P(Y = 1 | x, 0)."""
+    mean over the draws of P(Y = 1 | x, 1) - P(Y = 1 | x, 0).
+
+    With ``runs`` = k >= 2 (the convergence check, ``NCPFOLD_BCF_RUNS``) the model is fitted k times, each fit
+    an independent run of the same setting (one chain, its own grow-from-root start) with random seed
+    ``seed + j``; run 0 is exactly the main scoring's fit. rd_hat is the mean over all k runs' draws, and
+    R-hat and the effective sample size are computed across the k runs."""
 
     name = "bcf"
 
-    def __init__(self, seed: int = SEED, chains: Optional[int] = None):
+    def __init__(self, seed: int = SEED, runs: Optional[int] = None):
         from stochtree import BCFModel, OutcomeModel  # noqa: F401  (stochtree >= 0.4)
 
         self.seed = int(seed)
-        self.chains = int(chains or _bcf_chains())
-        if self.chains > int(BCF["num_gfr"]):
-            raise ValueError(f"{self.chains} chains need at least as many grow-from-root sweeps ({BCF['num_gfr']})")
+        self.runs = int(runs or _bcf_runs())
+        if self.runs < 1:
+            raise ValueError(f"runs must be at least 1, got {self.runs}")
         self.version = _version("stochtree")
         self.n_calls, self.seconds = 0, 0.0
+        self.last_run_means: Optional[np.ndarray] = None   # (runs, n_test) posterior means of the last fit
 
-    def _fit(self, Xtr, W, Y):
+    def _fit(self, Xtr, W, Y, seed: int):
         from stochtree import BCFModel, OutcomeModel
 
         s = BCF
-        general = {"random_seed": self.seed, "keep_every": s["keep_every"], "num_chains": self.chains,
+        general = {"random_seed": int(seed), "keep_every": s["keep_every"], "num_chains": s["num_chains"],
                    "propensity_covariate": s["propensity_covariate"], "adaptive_coding": s["adaptive_coding"],
                    "outcome_model": OutcomeModel(outcome="binary", link="probit"), "num_threads": s["num_threads"]}
         m = BCFModel()
@@ -333,29 +358,43 @@ class BCFEstimator:
         Xtr = np.asarray(Xtr, dtype=np.float64); Xte = np.asarray(Xte, dtype=np.float64)
         W = np.asarray(W).astype(int).ravel(); Y = np.asarray(Y).astype(int).ravel()
         n_te = len(Xte)
-        draws = None
+        runs = None
+        self.last_run_means = None
         if W.min() == W.max() or Y.min() == Y.max():
             rd = np.zeros(n_te)                                  # one arm or one outcome: no effect to learn
-        else:
-            m = self._fit(Xtr, W, Y)
-            draws = self._risk(m, Xte, 1.0) - self._risk(m, Xte, 0.0)   # (n_test, chains * draws), chain-major
+        elif self.runs == 1:
+            m = self._fit(Xtr, W, Y, self.seed)
+            draws = self._risk(m, Xte, 1.0) - self._risk(m, Xte, 0.0)   # (n_test, draws)
             rd = draws.mean(axis=1)
+            self.last_run_means = rd[None, :]
+        else:
+            per_run = []
+            for j in range(self.runs):                           # independent fits: own seed, own start, own chain
+                m = self._fit(Xtr, W, Y, self.seed + j)
+                per_run.append(self._risk(m, Xte, 1.0) - self._risk(m, Xte, 0.0))
+                del m
+            runs = np.stack(per_run)                             # (runs, n_test, draws)
+            rd = runs.mean(axis=(0, 2))
+            self.last_run_means = runs.mean(axis=2)
         self.n_calls += 1
         dt = time.time() - t0
         self.seconds += dt
-        if self.chains >= 2 and draws is not None:
-            per_img = draws.reshape(n_te, self.chains, -1).transpose(1, 0, 2)   # (chains, n_test, draws)
-            mean_rd = per_img.mean(axis=1)                                      # (chains, draws)
-            rh = np.array([split_rhat(per_img[:, i, :]) for i in range(n_te)])
-            es = np.array([ess(per_img[:, i, :]) for i in range(n_te)])
+        if runs is not None:
+            mean_rd = runs.mean(axis=1)                                         # (runs, draws)
+            rh = np.array([split_rhat(runs[:, i, :]) for i in range(n_te)])
+            es = np.array([ess(runs[:, i, :]) for i in range(n_te)])
+            sd = self.last_run_means.std(axis=0, ddof=1)                        # spread of the runs' posterior means
             _log_line("NCPFOLD_BCF_DIAG", {
-                "call": self.n_calls, "n_train": int(len(Xtr)), "n_test": int(n_te), "chains": self.chains,
-                "draws_per_chain": int(per_img.shape[2]), "probit": True, "seconds": round(dt, 2),
+                "call": self.n_calls, "n_train": int(len(Xtr)), "n_test": int(n_te), "runs": self.runs,
+                "independent_runs": True, "seeds": [self.seed + j for j in range(self.runs)],
+                "draws_per_run": int(runs.shape[2]), "probit": True, "seconds": round(dt, 2),
                 "rhat_mean_rd": split_rhat(mean_rd), "ess_mean_rd": ess(mean_rd),
                 "rhat_image_median": float(np.nanmedian(rh)), "rhat_image_max": float(np.nanmax(rh)),
-                "ess_image_median": float(np.nanmedian(es)), "ess_image_min": float(np.nanmin(es))})
+                "ess_image_median": float(np.nanmedian(es)), "ess_image_min": float(np.nanmin(es)),
+                "run_sd_image_median": float(np.median(sd)), "run_sd_image_max": float(np.max(sd)),
+                "run_range_mean_rd": float(np.ptp(self.last_run_means.mean(axis=1)))})
         if self.n_calls == 1:
-            print(f"bcf stochtree {self.version}: binary outcome, probit link, chains={self.chains} "
+            print(f"bcf stochtree {self.version}: binary outcome, probit link, independent runs={self.runs} "
                   f"n_train={len(Xtr)} d={Xtr.shape[1]} ({dt:.1f} s) "
                   f"settings={json.dumps(settings('bcf'), sort_keys=True)}", flush=True)
         return rd, np.zeros(n_te)
@@ -576,10 +615,20 @@ def register(name: str, seed: int = SEED) -> str:
     return name
 
 
+# the libraries whose versions every record carries (audit of #37, 31 Dec, finding 5); "unknown" = not installed
+LIBRARIES = ("econml", "stochtree", "xgboost", "scikit-learn", "numpy", "causalpfn")
+
+
+def library_versions() -> Dict[str, str]:
+    return {d: _version(d) for d in LIBRARIES}
+
+
 def record(names: Sequence[str]) -> Dict[str, str]:
-    """What a headline row and images_scored.json carry for these estimators."""
+    """What a headline row and images_scored.json carry for these estimators: their settings and the versions
+    of the libraries (``library_versions``)."""
     names = [n for n in names if n in NAMES]
     if not names:
         return {}
-    return {"effect_estimators": ",".join(names),
-            "effect_settings": json.dumps({n: settings(n) for n in names}, sort_keys=True)}
+    rec = {n: settings(n) for n in names}
+    rec["library_versions"] = library_versions()
+    return {"effect_estimators": ",".join(names), "effect_settings": json.dumps(rec, sort_keys=True)}
