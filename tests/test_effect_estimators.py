@@ -185,3 +185,22 @@ def test_bcf_difference_in_risk_and_diagnostics(tmp_path, monkeypatch):
     assert line["chains"] == 2 and line["draws_per_chain"] == 100 and line["n_test"] == 80
     assert np.isfinite(line["rhat_mean_rd"]) and np.isfinite(line["ess_mean_rd"])
     assert "filename" not in line
+
+
+def test_version_check_compare():
+    import importlib.util as iu
+    spec = iu.spec_from_file_location("vc", os.path.join(os.path.dirname(__file__), "..", "qsub",
+                                                         "paperB_effest_version_check.py"))
+    vc = iu.module_from_spec(spec); spec.loader.exec_module(vc)
+    rows = [{"deficit": d, "fold": k, "classifier": c, "learner": lr, "pehe_paper": 0.3 + 0.01 * k, "n_train": 100}
+            for d in ("a", "b") for k in range(3) for c in ("logistic_regression", "extra_trees") for lr in ("one", "two")]
+    stored = pd.DataFrame(rows)
+    same = vc.compare(stored, stored.copy())
+    assert same["max_abs_diff_pehe_paper"] == 0 and same["rows_pehe_paper_identical"] == len(stored)
+    new = stored.copy()
+    new.loc[(new["classifier"] == "logistic_regression") & (new["learner"] == "one") & (new["fold"] == 2),
+            "pehe_paper"] += 4e-4
+    r = vc.compare(stored, new, ["one"])
+    assert r["rows_compared"] == 12 and r["max_abs_diff_pehe_paper"] == pytest.approx(4e-4)
+    assert r["per_classifier_learner"]["extra_trees/one"]["max_abs_diff_pehe_paper"] == 0
+    assert vc.compare(stored, new.iloc[1:])["rows_only_stored"] == 1
