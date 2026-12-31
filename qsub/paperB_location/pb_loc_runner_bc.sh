@@ -95,7 +95,9 @@ done
 
 score(){  # SCENARIO VERSION SEED LEARNERS(comma): receptor then genetics
   local SCN=$1 V=$2 S=$3 L=${4//,/ } m t rc O=$P/loc/$1/$2/E13a_s$3; local F=$IN/E13a/E13a/seed$S/folds
-  for m in receptor genetics; do mkdir -p $O/$m/labels; cp -n $DEFLAB/$m/labels/labels_${m}_*.csv $O/$m/labels/ 2>/dev/null
+  for m in receptor genetics; do
+    [ "$(date +%s)" -gt $STOP ] && { say "1 Jan 21:00 reached: $SCN $V s$S $m not started"; return 1; }
+    mkdir -p $O/$m/labels; cp -n $DEFLAB/$m/labels/labels_${m}_*.csv $O/$m/labels/ 2>/dev/null
     t=$(date +%s)
     ( cd $C/neuro-causal-pfn-perfold && python -m ncpfold.score --reps $F --data-dir "$MAPS" --atlas-dir $AT \
         --fold-table $FTA --score-on validation --validation-table $FTV --modality $m --panel tabpfn --only-panel \

@@ -553,6 +553,14 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
     ctag = (("+vc%g" % construct["disco_thresh"] if "disco_thresh" in construct else "")
             + ("+hc%g" % construct["roi_thresh"] if "roi_thresh" in construct else "")
             + ("+gmap" if construct.get("graded_map") else "") + (f"+{rule}" if rule else ""))
+    # the causal forest and BCF (Paper B's further estimators) use the trial's known chance 0.5, so they are refused
+    # in any trial whose allocation depends on the lesion (the scenario's BIAS is not 0), whatever --propensity says
+    # (audit of 31 Dec 2026)
+    fixed_chance = [e for e in estimators if e in ("causal_forest", "bcf")]
+    bias = float(gr.HEADLINE_SCENARIOS.get(scenario_name, {}).get("BIAS", 0.0))
+    if fixed_chance and bias != 0.0:
+        sys.exit(f"scenario {scenario_name} allocates by lesion location (BIAS = {bias:g}): {', '.join(fixed_chance)} "
+                 "use the trial's known chance 0.5 and are refused here")
     # Paper B (31 Dec 2026): the DR- and X-learners with each trial's propensity (estimated from the latents,
     # or the simulator's true one, "simulator") instead of 0.5, allowed under location bias; folder and protocol get
     # +<scenario>+prop_<version>. Default "fixed": nothing changes.
@@ -568,10 +576,6 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
             sys.exit("--propensity needs the core package with evaluate_representation(propensity=): "
                      "update neuro-causal-pfn")
         prop_kw = {"propensity": propensity}
-        fixed_chance = [e for e in estimators if e in ("causal_forest", "bcf")]
-        if fixed_chance:
-            sys.exit(f"--propensity {propensity} does not reach {', '.join(fixed_chance)} (they use the trial's "
-                     "known chance 0.5): score them in a run without --propensity")
         ptag = f"+{scenario_name}+prop_{propensity}"
 
     classifiers = ["logistic_regression", "extra_trees"]
@@ -752,6 +756,8 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
                                           "site_age_sha256": sa_info["site_age_sha256"],
                                           "site_codes": sa_info["site_codes"]} if sa_info else {}),
                                       **rd_kw, **est_record, **construct_record,
+                                      **({"propensity": propensity, "scenario_name": scenario_name}
+                                         if prop_kw else {}),
                                       **({"effect_estimators": effect_record["effect_estimators"].split(","),
                                           "effect_settings": json.loads(effect_record["effect_settings"])}
                                          if effect_record else {})}))
