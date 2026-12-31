@@ -9,7 +9,8 @@
 # Myriad from the 28 Dec test read's copy: ~/Scratch/paperB_31dec/test_later_ref/test_phase0_ref.csv, staged to
 # $IN) within 0.0005 -- a check that the trials and the code are the test read's; X is new. A seed that fails stops
 # the runner. Merged code only (main with the X-learner: core ae1fc70, perfold 07d8ad2, or later; COMMITS file).
-# Card, flag and stop time as the 30 Dec runners. Prints no patient-level names.
+# Card: an owner-tagged flag, and the runner never starts beside another job (see "the card" below); no seed starts
+# after 1 Jan 21:00 London. The reference's sha256 is checked. Prints no patient-level names.
 # Usage: bash pb_test_later_runner_bc.sh [--dry-run]
 set -uo pipefail
 umask 077
@@ -20,6 +21,7 @@ MAPS="$MY/v45_timing/phase1b/allsite/Full data"; FTA=$MY/v45_timing/phase1b/alls
 AT=$MY/neuro-causal-pfn/data/atlases; DEFLAB=$MY/v45_timing/score_val
 FLAG=$B/PAPERB_HAS_CARD; LOG=$P/test_later.log; STOP=$(TZ=Europe/London date -d "2027-01-01 21:00:00" +%s)
 NEED_CORE=ae1fc70; NEED_PERF=07d8ad2
+REF_SHA256=${REF_SHA256:-978fcdf35733a3a5346ef7b4a707964821044d183b984b36a6878c5f4d4b3fe3}
 case "$P" in *score_test*) echo "refusing: output folder must not be Paper A's"; exit 2;; esac
 ts(){ TZ=Europe/London date '+%F %T %Z'; }
 say(){ echo "$(ts) $*" | tee -a $LOG; }
@@ -42,20 +44,38 @@ for S in 0 1 2; do F=$IN/E13a/E13a/seed$S/folds
 for p in "$MAPS" $FTA $AT/2mm_parcellations $SC/tabpfn_cache; do [ -e "$p" ] || { say "missing: $(basename "$p")"; ok=0; }; done
 for m in receptor genetics; do ls $DEFLAB/$m/labels/labels_${m}_*.csv > /dev/null 2>&1 || { say "missing: default labels ($m)"; ok=0; }; done
 [ -s $REF ] || { say "missing: phase-0 reference $REF"; ok=0; }
+[ -s $REF ] && [ "$(sha256sum $REF | cut -c1-64)" != "$REF_SHA256" ] && { say "phase-0 reference: sha256 differs from $REF_SHA256"; ok=0; }
 python -c "import torch, tabpfn, ncpfold.score; from neurocausalpfn.prior import giles_replica as g; assert hasattr(g, '_fit_predict_x'); assert torch.cuda.is_available()" 2>/dev/null \
   || { say "environment: imports, the X-learner or CUDA failed"; ok=0; }
 [ $ok -eq 1 ] || { say "checks failed; nothing runs"; exit 2; }
 say "checks passed | $(hostname) | core $CORE perfold $PERF | 3 test scorings (E13a seeds 0-2), each checked against the 28 Dec test read's S, T and DR"
 [ $DRY -eq 1 ] && { say "dry run: E13a s0, s1, s2 -> $P/E13a_s<S>; nothing scored"; exit 0; }
 
-touch $FLAG; trap 'rm -f $FLAG; say "flag removed (runner exit)"' EXIT; say "flag set: Paper A's runner starts nothing new"
-t0=$(date +%s)
+# ---- the card (audit of 31 Dec): the flag is taken atomically with an owner tag (host, PID, start time) and removed
+# only if it is still ours, as the network's launcher does; then the runner waits until no Paper A scoring process
+# (ncpfold.score) exists and no python process is on the card, on checks at least 3 minutes apart (a Paper A job can
+# start on the processor just before the flag). It never starts beside another job and stops waiting at 1 Jan 21:00.
+TAG="paperB test-later-read $(hostname -s) pid $$ $(date +%s)"
+ours(){ [ -f "$FLAG" ] && [ "$(cat "$FLAG" 2>/dev/null)" = "$TAG" ]; }
+release(){ if ours; then rm -f "$FLAG"; say "flag removed (runner exit)"; fi; }
+trap 'release' EXIT
+card_busy(){ [ "$(pgrep -u "$(id -u)" -f 'ncpfold[.]score' | wc -l)" -gt 0 ] \
+  || [ "$(nvidia-smi --query-compute-apps=process_name --format=csv,noheader | grep -c -i python)" -gt 0 ]; }
+said=0
+until ( set -C; echo "$TAG" > "$FLAG" ) 2>/dev/null; do
+  [ "$(date +%s)" -gt $STOP ] && { say "1 Jan 21:00 reached while another Paper B job held the card flag; nothing runs"; exit 1; }
+  [ $said = 0 ] && { say "another Paper B job holds the card flag ($(cat "$FLAG" 2>/dev/null)); waiting for it"; said=1; }
+  sleep 60
+done
+say "flag set ($TAG): Paper A's runner starts nothing new"
+t0=$(date +%s); free_since=0
 while :; do
-  busy=$(nvidia-smi --query-compute-apps=used_memory --format=csv,noheader,nounits | awk '$1 > 1000' | wc -l)
-  [ "$busy" -eq 0 ] && { say "card free"; break; }
+  if card_busy; then free_since=0
+  elif [ $free_since -eq 0 ]; then free_since=$(date +%s)
+  elif [ $(( $(date +%s) - free_since )) -ge 180 ]; then say "card free: no Paper A scoring process and no python on the card for 3 minutes"; break; fi
+  [ "$(date +%s)" -gt $STOP ] && { say "1 Jan 21:00 reached while waiting for the card; nothing runs"; exit 1; }
   w=$(( $(date +%s) - t0 ))
-  [ $w -ge 2400 ] && [ ! -f $P/wait40.logged ] && { touch $P/wait40.logged; say "card still in use after 40 minutes; still waiting"; }
-  [ $w -ge 10800 ] && { say "card still in use after 3 hours; starting beside it"; break; }
+  [ $w -ge 2400 ] && [ ! -f $P/wait40.logged ] && { touch $P/wait40.logged; say "card still in use after 40 minutes; still waiting (never starts beside another job)"; }
   sleep 60
 done
 
@@ -82,7 +102,9 @@ for m in ("receptor", "genetics"):
     for lrn in ("one", "two", "dr"):
         a = new[new.learner == lrn].groupby("deficit").pehe_paper.mean(); b = ref.loc[m][lrn]
         assert len(a) == 16 and len(b) == 16, (m, lrn)
-        mx[lrn] = max(mx.get(lrn, 0.0), float((a - b.reindex(a.index)).abs().max()))
+        d = (a - b.reindex(a.index)).abs()
+        assert not d.isna().any(), (m, lrn, "a deficit is missing or NaN in the new values or the reference")
+        mx[lrn] = max(mx.get(lrn, 0.0), float(d.max()))
     n_new = new[new.learner == "one"].groupby("deficit").n_test.sum(); assert (n_new == ref.loc[m]["n_test"].reindex(n_new.index)).all()
 print(f"phase 0 (seed {s}): largest difference from the 28 Dec test read: " + ", ".join(f"{k} {v:.2e}" for k, v in mx.items()) + "; tolerance 0.0005; same images")
 sys.exit(0 if max(mx.values()) < 0.0005 else 1)
