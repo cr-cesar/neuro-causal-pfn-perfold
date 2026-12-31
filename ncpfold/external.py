@@ -79,9 +79,13 @@ is byte-identical to before:
   model (classifier [+ regressor]) that the S/T/X/DR learners use. A checkpoint trained on one encoder-seed's
   latents belongs with that seed's read.
 - ``--rule R``: the trial rule of ``trial_rules`` (e.g. ``coverage_s4``, the linear rule; ``null``), as
-  ``score --rule``: same enrolment, the rule's true effect and common random numbers, indexed by the training
-  map's row, so a training slice draws what the validation read draws. The coverage rules read coverage labels
-  (their own cache files; ``--labels-only --rule R`` writes them). Outputs carry ``+<rule>``.
+  ``score --rule``: same enrolment and the rule's true effect. Every fold's training side keeps exactly the
+  UCLH read's trial (``ExternalRuleTrials``, audit of 31 Dec 2026): the rule's truth and common random numbers
+  are taken over the training listing alone, as ``score`` takes them, so each training map has the allocation
+  and outcome that read gives it. The external maps only get their true effect from the rule; they draw
+  nothing. The rank rules (``volume_*``, ``centroid_*``) rank within one trial's table and have no effect
+  defined for a map outside it: refused. The coverage rules read coverage labels (their own cache files;
+  ``--labels-only --rule R`` writes them). Outputs carry ``+<rule>``.
 - With any of these, ``ext_sets_all<tags>.csv`` adds one row per (set, source, split, deficit, classifier,
   learner): patients, folds, ``pehe_paper`` and ``mse`` (means over folds of the fold's value on the set's
   patients, as the sets table), with ``none/no_effect`` (predicting no effect) beside the fitted estimators.
@@ -92,6 +96,7 @@ Nothing here prints an image name: counts and errors only.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import csv
 import hashlib
@@ -685,11 +690,80 @@ def score_pool(folds, Zext: Dict[int, np.ndarray], labels_dev, labels_ext, pairs
 
     labels = pd.concat([labels_dev, labels_ext], ignore_index=True)
     preds: List[Dict] = []
-    res = gr.evaluate_representation(_lookup, labels, pairs, scenario, n_folds=len(folds),
-                                     folds=ext_folds, classifiers=classifiers, learners=learners,
-                                     dr_folds=dr_folds, dr_seed=dr_seed, collect_preds=preds,
-                                     deficits=deficits, **kw)
+    trials = (external_rule_trials(labels_dev, labels_ext) if kw.get("rule") is not None
+              else contextlib.nullcontext())
+    with trials:
+        res = gr.evaluate_representation(_lookup, labels, pairs, scenario, n_folds=len(folds),
+                                         folds=ext_folds, classifiers=classifiers, learners=learners,
+                                         dr_folds=dr_folds, dr_seed=dr_seed, collect_preds=preds,
+                                         deficits=deficits, **kw)
     return res, pd.DataFrame(preds)
+
+
+class ExternalRuleTrials:
+    """``trial_rules.RuleTrials`` for the external read (audit of 31 Dec 2026, point 1).
+
+    The replica's label table is the training listing (rows ``0 .. n_dev - 1``, the UCLH read's table, in its
+    order) followed by the external maps. A training row gets exactly the UCLH read's trial: its truth, its
+    allocation and its outcome come from ``RuleTrials(rule, labels_dev, split, half_cut, redraw)``, the object
+    ``score --rule`` builds over the same listing, so the common random numbers are indexed and drawn as there
+    (drawing them over the longer table would shift every outcome stream). An external row gets only its true
+    effect from the rule (``rule_truth`` over the external maps: the coverage rules and null are row by row);
+    it draws nothing, since nothing is fitted on it."""
+
+    def __init__(self, rule_trials_cls, rule: str, labels_dev, labels_ext, split: str, half_cut: float,
+                 redraw: int = 0):
+        from neurocausalpfn.prior import trial_rules as tr_rules
+        if rule in tr_rules.RANK_RULES:
+            raise ValueError(f"rank rule {rule!r}: no effect is defined for an external map")
+        self.rule, self.half_cut, self.n_dev = rule, float(half_cut), len(labels_dev)
+        self.dev = rule_trials_cls(rule, labels_dev, split, half_cut, redraw)
+        self.labels_ext = labels_ext
+        self._tau_ext: Dict[str, np.ndarray] = {}
+
+    def ext_tau(self, deficit_name: str) -> np.ndarray:
+        """The rule's effect over the external maps (nan off the trial's enrolment)."""
+        if deficit_name not in self._tau_ext:
+            from neurocausalpfn.prior import trial_rules as tr_rules
+            m, tau, _p1, _p0 = tr_rules.rule_truth(self.rule, self.labels_ext, deficit_name, self.half_cut)
+            full = np.full(len(self.labels_ext), np.nan)
+            full[m] = tau
+            self._tau_ext[deficit_name] = full
+        return self._tau_ext[deficit_name]
+
+    def slices(self, deficit_name: str, rows_tr, rows_te):
+        """(y_true of the training rows, W, Y, y_true of the external rows), as ``RuleTrials.slices``."""
+        rows_tr = np.asarray(rows_tr, dtype=np.int64)
+        rows_te = np.asarray(rows_te, dtype=np.int64)
+        if (rows_tr >= self.n_dev).any() or (rows_te < self.n_dev).any():
+            raise ValueError("external read: training rows come from the training listing and evaluation "
+                             "rows from the external maps")
+        y_tr, W, Y, _ = self.dev.slices(deficit_name, rows_tr, rows_tr[:0])
+        tau = self.ext_tau(deficit_name)[rows_te - self.n_dev]
+        if np.isnan(tau).any():
+            raise ValueError(f"{deficit_name}: an external row outside the trial's enrolment was asked for")
+        return y_tr, W, Y, (tau + 1.0) / 2.0
+
+
+@contextlib.contextmanager
+def external_rule_trials(labels_dev, labels_ext):
+    """While scoring, ``evaluate_representation(rule=...)`` builds ``ExternalRuleTrials`` instead of
+    ``RuleTrials`` over the joined table (the core function is unchanged; restored on exit)."""
+    from neurocausalpfn.prior import trial_rules as tr_rules
+
+    original = tr_rules.RuleTrials
+    n = len(labels_dev) + len(labels_ext)
+
+    def build(rule, labels_df, split, half_cut=0.05, redraw=0):
+        if len(labels_df) != n:
+            raise ValueError(f"external read: label table of {len(labels_df)} rows, expected {n}")
+        return ExternalRuleTrials(original, rule, labels_dev, labels_ext, split, half_cut, redraw)
+
+    tr_rules.RuleTrials = build
+    try:
+        yield
+    finally:
+        tr_rules.RuleTrials = original
 
 
 def set_table(preds_by_split: Dict[str, "object"], pool, classifier: str = "tabpfn",
@@ -799,6 +873,9 @@ def rule_options(rule: Optional[str]):
     from neurocausalpfn.prior import trial_rules as tr_rules
     if rule not in tr_rules.RULES:
         sys.exit(f"unknown --rule {rule!r}; choose from {list(tr_rules.RULES)}")
+    if rule in tr_rules.RANK_RULES:
+        sys.exit(f"--rule {rule}: a rank rule ranks the lesions of one trial's table; its effect on an external "
+                 f"map is not defined (the external read takes the coverage rules and null)")
     opts = {"coverage": True} if rule in tr_rules.COVERAGE_LEVELS else {}
     return opts, {"rule": rule, "rule_half_cut": gr.ROI_THRESH}, f"+{rule}"
 
@@ -859,7 +936,6 @@ def run(rep_dir: str, pool_tsv: str, data_dir: str, atlas_dir: str, fold_table_c
     import pandas as pd
 
     from neurocausalpfn.prior import giles_replica as gr
-    from neurocausalpfn.utils.runtime import resolve_device
 
     from .folds import file_md5, list_images, load_fold_table, modality_dirs, task_dir
     from .score import rep_meta
@@ -872,7 +948,7 @@ def run(rep_dir: str, pool_tsv: str, data_dir: str, atlas_dir: str, fold_table_c
     var_dir = os.path.dirname(os.path.abspath(rep_dir))
     n_folds = int(meta.get("n_folds", 10))
     os.makedirs(out, exist_ok=True)
-    dev = resolve_device({"device": device})
+    dev = None                                         # resolved when a fold is encoded (torch only then)
 
     pool = read_pool(pool_tsv)
     scored = pool[pool["scored"] == 1].reset_index(drop=True)
@@ -923,6 +999,12 @@ def run(rep_dir: str, pool_tsv: str, data_dir: str, atlas_dir: str, fold_table_c
                     Zext[k] = z["Z"].copy()
                     print(f"fold {k}: external latents already encoded ({Zext[k].shape[1]} dims)", flush=True)
                     continue
+        if dev is None:
+            if device == "cpu":
+                dev = "cpu"                            # what resolve_device gives, without importing torch
+            else:
+                from neurocausalpfn.utils.runtime import resolve_device
+                dev = resolve_device({"device": device})
         enc = load_fold_encoder(os.path.join(var_dir, f"fold{k}"), spec, dev, atlas_dir=atlas_dir)
         if site_age_features and enc.needs_u:
             sys.exit("--site-age-features: this encoder already reads site and age")
@@ -997,8 +1079,13 @@ def run(rep_dir: str, pool_tsv: str, data_dir: str, atlas_dir: str, fold_table_c
         if rule is not None:
             est_record["rule"] = rule
         if est_names:
+            from . import effect_estimators
             est_record["estimators"] = est_names
             est_record["estimator_kinds"] = list(_ESTIMATOR_RECORDS)
+            eff = effect_estimators.record(est_names)       # Paper B's further estimators: fixed settings
+            if eff:
+                est_record["effect_estimators"] = eff["effect_estimators"].split(",")
+                est_record["effect_settings"] = json.loads(eff["effect_settings"])
     else:
         classifiers = list(panel) if only_panel else ["logistic_regression", "extra_trees"] + list(panel)
         if panel:
@@ -1124,7 +1211,9 @@ def main(argv=None):
                          "ideal scenario only; outputs get +<rule>")
     ap.add_argument("--estimators", nargs="*", default=[],
                     help="Paper B: estimators by name (ncpfold.estimator_hook): path/pfn.pt (as pfn), "
-                         "NAME=path/pfn.pt (as pfn_NAME; several), causalpfn, a registered KIND[:ARG], or a "
+                         "NAME=path/pfn.pt (as pfn_NAME; several), causalpfn, Paper B's further estimators "
+                         "causal_forest, bcf, xgb_tuned, lr_tuned (ncpfold.effect_estimators; with "
+                         "--dr-bases xgb_tuned lr_tuned for their DR-learner), a registered KIND[:ARG], or a "
                          "plug-in NAME=module:attr[:ARG]")
     ap.add_argument("--only-estimators", action="store_true",
                     help="with --estimators: no logistic regression / extra trees")
