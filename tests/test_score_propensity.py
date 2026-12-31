@@ -72,3 +72,11 @@ def test_cli_and_refusals(monkeypatch, tmp_path):
     assert got["propensity"] == "fixed"
     with pytest.raises(SystemExit):
         score.main(["--reps", "r", "--data-dir", "d", "--atlas-dir", "a", "--propensity", "guess"])
+
+@pytest.mark.parametrize("est", ["causal_forest", "bcf"])
+def test_propensity_with_the_fixed_chance_estimators_is_refused(tmp_path, monkeypatch, sk_test, est):
+    # the causal forest and BCF (Paper B's further estimators) use the trial's known chance 0.5, so --propensity
+    # would not reach them: the run stops before any fit
+    with pytest.raises(SystemExit, match=est):
+        _run(tmp_path, monkeypatch, sk_test, scenario_name="location_bias_040", learners=["one", "x"],
+             propensity="estimated", estimators=[est])
