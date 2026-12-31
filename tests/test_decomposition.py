@@ -172,3 +172,50 @@ def test_cli_writes_aggregates_only(tmp_path, capsys):
     assert prov["boot"] == 100 and prov["seed"] == 20261218 and len(prov["inputs"]) == 2
     summary = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert set(summary["pooled"]) == {"no_effect", "representation", "outcomes", "estimator_swap"}
+
+
+# ---- 31 Dec 2026: the optional terms of the squared recount (distance, leftover, gap_squares) ----
+def test_distance_terms_add_up_and_match_a_hand_computation(tmp_path):
+    d = _runs(tmp_path)
+    by_trial, absolute, shares, info = dc.decompose(d, n_boot=200, distance=True, share_over_f1=True)
+    t = by_trial
+    np.testing.assert_allclose(t["leftover"], t["outcomes"] - t["distance"], atol=1e-12)
+    np.testing.assert_allclose(t["gap_squares"], t["representation"] - t["outcomes"], atol=1e-12)
+    # by hand on receptor / hearing: distance and twice the cross term, seeds averaged
+    sub = d[(d["modality"] == "receptor") & (d["deficit"] == "hearing")]
+    piv = sub.pivot(index=["seed", "fold", "filename"], columns="estimator", values="tau_hat")
+    tau = (2 * sub[sub["estimator"] == "tabpfn:one"].set_index(["seed", "fold", "filename"])["y_true"] - 1)
+    t1, tr = piv["tabpfn:one"], piv["tabpfn:oracle"]
+    dist = ((t1 - tr) ** 2).groupby(level="seed").mean().mean()
+    cross2 = (2 * (t1 - tr) * (tr - tau.reindex(piv.index))).groupby(level="seed").mean().mean()
+    row = t[(t["modality"] == "receptor") & (t["deficit"] == "hearing")].iloc[0]
+    assert row["distance"] == pytest.approx(dist) and row["leftover"] == pytest.approx(cross2)
+    # the per-image distance column is not an estimator
+    assert not any(c.endswith(dc.DIST) for c in absolute["term"] if c.startswith(("mse_", "estimation_")))
+    assert info["distance"].startswith("(tau_hat tabpfn:one")
+    # shares of both denominators, tagged
+    assert list(shares.columns[:3]) == ["representation", "term", "over"]
+    v = absolute.set_index("term")["value"]
+    s1 = shares[shares["over"] == "mse_tabpfn:one"].set_index("term")["share"]
+    s0 = shares[shares["over"] == "no_effect"].set_index("term")["share"]
+    assert s1["representation"] == pytest.approx(v["representation"] / v["mse_tabpfn:one"])
+    assert s0["distance"] == pytest.approx(v["distance"] / v["no_effect"])
+    assert "mse_tabpfn:one" not in s1.index
+    for col in ("lo", "hi", "lo_patients", "hi_patients"):
+        assert absolute.loc[absolute["term"].isin(["distance", "leftover", "gap_squares"]), col].notna().all()
+
+
+def test_without_the_new_flags_the_output_is_unchanged(tmp_path):
+    d = _runs(tmp_path)
+    a = dc.decompose(d, n_boot=100)
+    b = dc.decompose(d, n_boot=100, distance=False, share_over_f1=False)
+    for x, y in zip(a[:3], b[:3]):
+        pd.testing.assert_frame_equal(x, y)
+    assert list(a[2].columns) == ["representation", "term", "share", "lo", "hi", "lo_patients", "hi_patients"]
+    assert not {"distance", "leftover", "gap_squares"} & set(a[1]["term"]) and "distance" not in a[3]
+
+
+def test_distance_needs_the_s_learner(tmp_path):
+    d = _runs(tmp_path, ests={"tabpfn:oracle": 0.3, "logistic_regression:x": 0.6})
+    with pytest.raises(SystemExit, match="--distance needs"):
+        dc.decompose(d, n_boot=50, distance=True)

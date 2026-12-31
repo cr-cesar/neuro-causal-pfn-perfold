@@ -24,6 +24,16 @@ Estimators are named ``classifier:learner`` as in the prediction files (``tabpfn
   estimation_<X>   MSE(X) - MSE(M-e) for every estimator X in the files; mse_<X> = MSE(X)
 so that MSE(M-f2) = representation + outcomes + estimator_swap exactly, trial by trial and pooled.
 
+With ``--distance`` (31 Dec 2026, the squared recount of H2), three more terms from the same per-image rows:
+  distance         mean (tau_hat_f1 - tau_hat_rep)^2: how far the S-learner's predictions lie from the fit to the
+                   true effects (the per-image column ``dist2``)
+  leftover         outcomes - distance = 2 mean (tau_hat_f1 - tau_hat_rep)(tau_hat_rep - tau): twice the cross
+                   term; zero if M-e were the best possible guess given Z
+  gap_squares      representation - outcomes = 2 MSE(M-e) - MSE(M-f1): positive when the representation's part is
+                   the larger in squares
+and ``--share-over-f1`` adds each term's share of the S-learner's own squared error (mse_<f1>) beside its share of
+no_effect (the shares table then gets a column ``over``).
+
 Pooled: the mean over the networks of each modality, then the mean of the two modalities. Shares: each pooled
 term over the pooled no_effect; absolute values beside them.
 
@@ -57,6 +67,7 @@ LEVEL = 0.95
 MIN_TEST_TRIAL = 5
 SPLITS = ("receptor", "genetics")
 M0 = "M-0"
+DIST = "dist2"          # per-image (tau_hat_f1 - tau_hat_rep)^2, only with distance=True
 IMAGE_KEY = ["modality", "seed", "deficit", "fold", "filename"]
 
 
@@ -108,10 +119,11 @@ def read_predictions(files: Sequence[str]):
     return d, runs[0]
 
 
-def image_table(d, rep: str):
+def image_table(d, rep: str, distance_of: Optional[str] = None):
     """Wide table: one row per scored image of a trial and seed (IMAGE_KEY), one squared effect error column per
     estimator, plus M-0. Estimators must cover exactly the images the representation term covers in every
-    (modality, seed); an estimator absent from some (modality, seed) is dropped (returned)."""
+    (modality, seed); an estimator absent from some (modality, seed) is dropped (returned). With ``distance_of``
+    (an estimator, M-f1), also the column DIST = (tau_hat of distance_of - tau_hat of rep)^2 per image."""
     full = set(zip(d["modality"], d["seed"]))
     have = {e: set(zip(x["modality"], x["seed"])) for e, x in d.groupby("estimator")}
     if rep not in have:
@@ -129,21 +141,34 @@ def image_table(d, rep: str):
     if (yt.max(axis=1) - yt.min(axis=1)).abs().max() > 0:
         raise SystemExit("the prediction files disagree on the true effect of some images")
     w[M0] = (2.0 * yt.iloc[:, 0] - 1.0) ** 2
+    if distance_of is not None:
+        if distance_of not in w.columns:
+            raise SystemExit(f"--distance needs the rows of {distance_of!r} in every (modality, seed)")
+        th = d[d["estimator"].isin([distance_of, rep])].pivot(index=IMAGE_KEY, columns="estimator",
+                                                              values="tau_hat")
+        th = th.reindex(w.index)
+        w[DIST] = (th[distance_of].to_numpy(dtype=float) - th[rep].to_numpy(dtype=float)) ** 2
     return w.reset_index(), dropped
 
 
-def term_map(estimators: Sequence[str], rep: str, f1: str, f2: str) -> Dict[str, Dict[str, float]]:
-    """term -> {estimator: coefficient}: every term is a linear combination of estimator MSEs."""
+def term_map(estimators: Sequence[str], rep: str, f1: str, f2: str,
+             distance: bool = False) -> Dict[str, Dict[str, float]]:
+    """term -> {estimator: coefficient}: every term is a linear combination of estimator MSEs (and, with
+    ``distance``, of the per-image column DIST)."""
     terms: Dict[str, Dict[str, float]] = {"no_effect": {M0: 1.0}, "representation": {rep: 1.0}}
     if f1 in estimators:
         terms["outcomes"] = {f1: 1.0, rep: -1.0}
         if f2 in estimators:
             terms["estimator_swap"] = {f2: 1.0, f1: -1.0}
+        if distance and DIST in estimators:
+            terms["distance"] = {DIST: 1.0}
+            terms["leftover"] = {f1: 1.0, rep: -1.0, DIST: -1.0}
+            terms["gap_squares"] = {rep: 2.0, f1: -1.0}
     for x in estimators:
-        if x not in (M0,):
+        if x not in (M0, DIST):
             terms[f"mse_{x}"] = {x: 1.0}
     for x in estimators:
-        if x not in (M0, rep):
+        if x not in (M0, rep, DIST):
             terms[f"estimation_{x}"] = {x: 1.0, rep: -1.0}
     return terms
 
@@ -267,12 +292,15 @@ def patient_bootstrap(layout: Layout, terms, blank: np.ndarray, n_boot: int, see
     return np.concatenate(out, axis=0)
 
 
-def summarise(point, boot_t, boot_p, V, layout: Layout, terms, label: str, level: float = LEVEL):
+def summarise(point, boot_t, boot_p, V, layout: Layout, terms, label: str, level: float = LEVEL,
+              share_over: Sequence[str] = ("no_effect",)):
     import pandas as pd
 
     a = (1.0 - level) / 2.0
     names = list(terms)
     k0 = names.index("no_effect")
+    tagged = tuple(share_over) != ("no_effect",)   # more than the default denominator: say which one per row
+    dens = [(o, names.index(o)) for o in share_over if o in names]
     by_mod = {}
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
@@ -293,30 +321,38 @@ def summarise(point, boot_t, boot_p, V, layout: Layout, terms, label: str, level
                              lo_patients=plo, hi_patients=phi,
                              **{m: by_mod[m][k] if m in by_mod else np.nan for m in SPLITS},
                              trials=int(n_ok[k])))
-        if name != "no_effect" and point[k0] > 0:
+        for over, kd in dens:
+            if name in ("no_effect", over) or not point[kd] > 0:
+                continue
             with np.errstate(invalid="ignore", divide="ignore"):
-                sh_t = boot_t[:, k] / np.where(boot_t[:, k0] > 0, boot_t[:, k0], np.nan)
-                sh_p = boot_p[:, k] / np.where(boot_p[:, k0] > 0, boot_p[:, k0], np.nan)
+                sh_t = boot_t[:, k] / np.where(boot_t[:, kd] > 0, boot_t[:, kd], np.nan)
+                sh_p = boot_p[:, k] / np.where(boot_p[:, kd] > 0, boot_p[:, kd], np.nan)
             slo, shi = q(sh_t); splo, sphi = q(sh_p)
-            rows_sh.append(dict(representation=label, term=name, share=point[k] / point[k0], lo=slo, hi=shi,
-                                lo_patients=splo, hi_patients=sphi))
+            row = dict(representation=label, term=name, share=point[k] / point[kd], lo=slo, hi=shi,
+                       lo_patients=splo, hi_patients=sphi)
+            if tagged:
+                row = dict(representation=label, term=name, over=over,
+                           **{c: v for c, v in row.items() if c not in ("representation", "term")})
+            rows_sh.append(row)
     return pd.DataFrame(rows_abs), pd.DataFrame(rows_sh)
 
 
 def decompose(d, rep: str = "tabpfn:oracle", f1: str = "tabpfn:one", f2: str = "pfn:in_context",
               patients: Optional[Dict[str, str]] = None, n_boot: int = B_DEFAULT, seed: int = SEED_DEFAULT,
-              label: str = "", level: float = LEVEL):
-    """(by_trial, absolute, shares, info) from the prediction rows ``d`` (``read_predictions``)."""
-    w, dropped = image_table(d, rep)
+              label: str = "", level: float = LEVEL, distance: bool = False, share_over_f1: bool = False):
+    """(by_trial, absolute, shares, info) from the prediction rows ``d`` (``read_predictions``). ``distance`` and
+    ``share_over_f1``: the optional terms and shares of the module docstring (off: the output is unchanged)."""
+    w, dropped = image_table(d, rep, distance_of=f1 if distance else None)
     estimators = [M0] + sorted(c for c in w.columns if c not in IMAGE_KEY + [M0])
-    terms = term_map(estimators, rep, f1, f2)
+    terms = term_map(estimators, rep, f1, f2, distance=distance)
     layout = Layout(w, patients, estimators)
     blank = layout.n_images() < MIN_TEST_TRIAL
     V, by_trial = trial_terms(layout, terms, blank)
     point = pooled(V, layout)[0]
     boot_t = trial_bootstrap(V, layout, n_boot, seed)
     boot_p = patient_bootstrap(layout, terms, blank, n_boot, seed)
-    absolute, shares = summarise(point, boot_t, boot_p, V, layout, terms, label, level)
+    share_over = ("no_effect", f"mse_{f1}") if share_over_f1 else ("no_effect",)
+    absolute, shares = summarise(point, boot_t, boot_p, V, layout, terms, label, level, share_over)
     notes = []
     if f1 not in estimators:
         notes.append(f"M-f1 ({f1}) absent: no outcomes or estimator_swap term")
@@ -329,6 +365,8 @@ def decompose(d, rep: str = "tabpfn:oracle", f1: str = "tabpfn:one", f2: str = "
                 n_images={m: int(w.loc[(w["modality"] == m) & (w["seed"] == layout.seeds[0])].shape[0])
                           for m in layout.modalities},
                 notes=notes)
+    if distance:
+        info["distance"] = f"(tau_hat {f1} - tau_hat {rep})^2"
     return by_trial, absolute, shares, info
 
 
@@ -366,6 +404,10 @@ def main(argv=None):
     ap.add_argument("--f2", default="pfn:in_context", help="M-f2, the estimator swapped in for M-f1")
     ap.add_argument("--boot", type=int, default=B_DEFAULT)
     ap.add_argument("--seed", type=int, default=SEED_DEFAULT)
+    ap.add_argument("--distance", action="store_true",
+                    help="also the terms distance, leftover and gap_squares (module docstring)")
+    ap.add_argument("--share-over-f1", action="store_true",
+                    help="also each term's share of M-f1's squared error (shares table gets a column 'over')")
     a = ap.parse_args(argv)
     import pandas as pd
 
@@ -373,7 +415,8 @@ def main(argv=None):
     d, run = read_predictions(files)
     label = f"{run['eid']}|{run['label']}|{run['channel']}|{run['protocol']}"
     by_trial, absolute, shares, info = decompose(d, a.rep, a.f1, a.f2, load_patients(a.patients), a.boot,
-                                                 a.seed, label)
+                                                 a.seed, label, distance=a.distance,
+                                                 share_over_f1=a.share_over_f1)
     os.makedirs(a.out, exist_ok=True)
     by_trial.to_csv(os.path.join(a.out, "decomposition_by_trial.csv"), index=False)
     absolute.to_csv(os.path.join(a.out, "decomposition_absolute.csv"), index=False)
