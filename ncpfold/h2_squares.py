@@ -21,6 +21,12 @@ module reads the same runs again in squares, by the rule posted on BOARD 2 befor
 - Wording only, no pass mark: per rule, "representation larger" if the gap's interval lies above zero in both
   bootstraps, "outcomes larger" if below zero in both, else "no difference shown". No verdict is drawn for the null
   rule's shares (no effect to share); its absolute values are the floors.
+- The order of counting (BOARD 2, 31 Dec, amendment before any number was opened): in squares the split depends on
+  which part is counted first. These runs hold two of the four fits a trial needs for the three parts (the
+  description alone, outcomes alone, the two together): the S-learner and the fit to the true effects on the 50
+  latent variables, not the two on the trial's true coverages. So every part, count and wording here is "with the
+  description counted first" (the column verdict_description_first), and no conclusion that one part is larger rests
+  on it alone; the three parts need the scoring proposed on the Board.
 - Checks first (``--check-only`` stops after them; nothing is printed of the values): 36 prediction files, one per
   rule x seed x split, each run DONE; exactly the estimators tabpfn:one and tabpfn:oracle; 16 deficits x 10 folds per
   split; the same images per (seed, split, deficit, fold) under every rule; the root error recomputed per fold from the
@@ -189,7 +195,7 @@ def main(argv=None):
                            trials_outcomes_larger_squares=int((bt.loc[ok, "outcomes"] > bt.loc[ok, "representation"])
                                                               .sum()),
                            **root_counts(data[rule]),
-                           verdict_squares=verdict(g["lo"], g["hi"], g["lo_patients"], g["hi_patients"]),
+                           verdict_description_first=verdict(g["lo"], g["hi"], g["lo_patients"], g["hi_patients"]),
                            patients=info["n_patients"], blanked=info["trials_blanked"]))
     os.makedirs(a.out, exist_ok=True)
     keep = ["rule", "modality", "deficit", "n_images", "n_seeds", "no_effect", "representation", "outcomes",

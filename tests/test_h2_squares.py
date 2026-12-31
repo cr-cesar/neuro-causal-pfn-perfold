@@ -73,7 +73,7 @@ def test_recount_runs_and_its_parts_agree(tmp_path, capsys):
     bt = pd.read_csv(os.path.join(out, "h2_squares_by_trial.csv"), keep_default_na=False)
     # "null" is a rule name here, not a missing value
     assert list(c["rule"]) == hs.RULES and (c["trials"] == 2 * len(DEF)).all()
-    assert set(c["verdict_squares"]) <= {"representation larger", "outcomes larger", "no difference shown"}
+    assert set(c["verdict_description_first"]) <= {"representation larger", "outcomes larger", "no difference shown"}
     for rule, g in ab.groupby("rule"):
         v = g.set_index("term")["value"]
         assert v["outcomes"] == pytest.approx(v["mse_tabpfn:one"] - v["representation"], abs=1e-12)
