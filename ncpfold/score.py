@@ -72,6 +72,15 @@ These rows never enter the headline. The output folder is not tagged: give such
 a run its own ``--out-root``. Its headline row and ``images_scored.json`` record
 the learners and bases.
 
+Paper B's further estimators (30 Dec 2026; ``ncpfold.effect_estimators``), through
+``--estimators``: ``causal_forest`` (econml, known chance 0.5, honest trees) and ``bcf``
+(stochtree's Bayesian causal forest, posterior mean of the difference in risk) as in-context
+estimators, ``xgb_tuned`` and ``lr_tuned`` (XGBoost and logistic regression tuned by inner
+cross-validation inside the patients each model is fitted on) as classifiers with regressor
+twins, for ``--learners one two dr --dr-bases xgb_tuned lr_tuned``. Their fixed settings go into
+the headline row (``effect_estimators``, ``effect_settings``) and ``images_scored.json``. Not
+given, nothing changes.
+
 Paper A's construct-shift check and deficit x rule analysis (28 Dec 2026;
 registration 6.7 and 6.9, design 5.4.4 and 8.5; core ``trial_rules``). All off
 by default, and then every output file is byte-identical to before:
@@ -105,6 +114,7 @@ from neurocausalpfn.prior import giles_replica as gr
 from .folds import (all_folds, file_md5, list_images, load_fold_table, load_groups,
                     modality_dirs, task_dir, validation_pseudo_folds)
 
+from .effect_estimators import NAMES as EFFECT_ESTIMATORS  # noqa: E402
 from .image_log import scoring_log, write_json  # noqa: E402
 from .site_age import SITE_AGE_TAG, load_site_age, with_site_age  # noqa: E402
 
@@ -552,9 +562,14 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
         elif name.endswith(".pt"):
             from neurocausalpfn.pfn.estimator import PFNEstimator
             gr.register_estimator("pfn", PFNEstimator(name)); name = "pfn"
+        elif name in EFFECT_ESTIMATORS:
+            from . import effect_estimators
+            name = effect_estimators.register(name)
         else:
             raise ValueError(f"unknown estimator {name!r}")
         classifiers.append(name)
+    from . import effect_estimators
+    effect_record = effect_estimators.record(estimators)
     if only_estimators and estimators:
         classifiers = classifiers[2:]        # the design's Tier 4: the fixed estimator alone
     est_kw: Dict = {}
@@ -683,6 +698,7 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
         row.update(construct_record)
         if est_record:
             row.update({k: ",".join(v) if isinstance(v, list) else v for k, v in est_record.items()})
+        row.update(effect_record)
 
         out_dir = os.path.join(out_root, "replica", meta["eid"],
                                str(meta["label"]).replace("/", "_"), f"seed{meta['seed']}",
@@ -702,7 +718,10 @@ def score_reps(rep_dirs: List[str], data_dir: str, atlas_dir: str, out_root: str
                                       **({"extra_features": ["site", "age"],
                                           "site_age_sha256": sa_info["site_age_sha256"],
                                           "site_codes": sa_info["site_codes"]} if sa_info else {}),
-                                      **rd_kw, **est_record, **construct_record}))
+                                      **rd_kw, **est_record, **construct_record,
+                                      **({"effect_estimators": effect_record["effect_estimators"].split(","),
+                                          "effect_settings": json.loads(effect_record["effect_settings"])}
+                                         if effect_record else {})}))
         print(f"  {name}: PEHE paper {row.get('pehe_paper_mean', float('nan')):.3f}  "
               f"(code-scale {agg['pehe_mean']:.3f}, {agg['classifier']}/{agg['learner']}, "
               f"{agg['n_deficits']} deficits) -> {out_dir}")
@@ -797,8 +816,11 @@ def main(argv=None):
                     help="the same filename,group,rank,fold CSV the folds were trained with "
                          "(its md5 must equal the one stored in meta.json)")
     ap.add_argument("--estimators", nargs="*", default=[],
-                    help="extra in-context estimators: 'causalpfn' (off-the-shelf, fixed weights) "
-                         "or a path to a trained Neuro-Causal-PFN checkpoint (pfn.pt)")
+                    help="extra estimators: 'causalpfn' (off-the-shelf, fixed weights), a path to a trained "
+                         "Neuro-Causal-PFN checkpoint (pfn.pt), or Paper B's further estimators (30 Dec 2026, "
+                         "ncpfold.effect_estimators): causal_forest and bcf (in-context: one fit per trial and "
+                         "fold), xgb_tuned and lr_tuned (tuned inside the training patients; scored with the "
+                         "run's learners, e.g. --learners one two dr --dr-bases xgb_tuned lr_tuned)")
     ap.add_argument("--only-estimators", action="store_true",
                     help="score the --estimators alone (no logistic regression / extra trees)")
     ap.add_argument("--ensemble", action="store_true",
