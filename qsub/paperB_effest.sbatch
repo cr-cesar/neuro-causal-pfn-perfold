@@ -41,7 +41,7 @@ python - "$VENV" <<'PY' || { echo "library versions differ from the fixed ones";
 import importlib.metadata as md
 import sys
 want = {"effest": {"econml": "0.16.0", "stochtree": "0.4.5", "xgboost": "2.1.4", "scikit-learn": "1.6.1"},
-        "panel": {"scikit-learn": "1.4.2", "xgboost": "2.1.4"},
+        "panel": {"scikit-learn": "1.4.2"},                       # the panel venv has no xgboost
         "neuro": {"causalpfn": "0.1.4"}}[sys.argv[1]]
 have = {}
 for d in want:

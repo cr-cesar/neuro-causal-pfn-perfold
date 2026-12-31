@@ -3,7 +3,7 @@
 # Light: scores nothing, reads no image. Usage: CORE=<merged core sha> PERFOLD=<merged perfold sha> bash paperB_effest_setup.sh
 # The venv ~/venvs_ng/effest is new (approved 30 Dec, Paper B session): the shared venvs (panel, neuro) are not touched.
 # numpy, scipy, pandas, joblib and nibabel are pinned to the panel venv's versions (constraints from
-# its pip freeze), xgboost to 2.1.4 as in the panel venv. scikit-learn is 1.6.1, not the panel's 1.4.2: stochtree 0.4.5 imports functions that scikit-learn
+# its pip freeze); xgboost to 2.1.4, the version of the 28 Dec XGBoost values (the panel venv has no xgboost). scikit-learn is 1.6.1, not the panel's 1.4.2: stochtree 0.4.5 imports functions that scikit-learn
 # added in 1.5 and 1.6, and no stochtree release from 0.3.1 on imports with 1.4.2. Plus econml 0.16.0 (causal forest)
 # and stochtree 0.4.5 (Bayesian causal forest). No torch: the scoring path does not import it.
 set -euo pipefail
