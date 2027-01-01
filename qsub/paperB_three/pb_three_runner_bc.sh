@@ -9,7 +9,7 @@
 #      on Myriad (inputs/paperA_truecov2_sha.tsv), else nothing runs.
 #   2. Phase 0: the sharp rule, all 32 trials; the S-learner per trial must reproduce Paper A's ceiling run
 #      (inputs/paperA_truecov2_S.csv: split, k, s_learner) within 0.0005, else nothing more runs.
-#   3. The five other rules x 32 trials, two lanes (one per split) on the card.
+#   3. The five other rules x 32 trials, in LANES lanes side by side on the card (default 6).
 #   4. The reading (ncpfold.h2_three_parts): checks first; it opens the numbers only if every check passes.
 # Card: the flag /scratch0/ccornejo/PAPERB_HAS_CARD while it runs (Paper A's runner then starts nothing new); waits
 # for a free card (no compute process over 1 GB). No new scoring after 1 Jan 21:00 London. Prints no patient-level
@@ -25,12 +25,12 @@ MAPS="$MY/v45_timing/phase1b/allsite/Full data"; FTA=$MY/v45_timing/phase1b/alls
 FTV=$MY/g1_rerun/in/export_bcb/fold_table.csv; AT=$MY/neuro-causal-pfn/data/atlases; DEFLAB=$MY/v45_timing/score_val
 COVLAB=$B/paperB_30dec/labels_cov; REPS=$P/reps; OUT=$P/cov
 FLAG=$B/PAPERB_HAS_CARD; LOG=$P/three.log; STOP=$(TZ=Europe/London date -d "2027-01-01 21:00:00" +%s)
-RULES=(coverage_s4 coverage_s3 coverage_s2 coverage_s1 null)
+RULES=(coverage_s4 coverage_s3 coverage_s2 coverage_s1 null); LANES=${LANES:-6}
 ts(){ TZ=Europe/London date '+%F %T %Z'; }
 say(){ echo "$(ts) $*" | tee -a $LOG; }
 mkdir -p $P/logs $OUT; touch $P/done.tsv
 source $SC/venv/bin/activate
-export OMP_NUM_THREADS=8 OPENBLAS_NUM_THREADS=8 TABPFN_MODEL_CACHE_DIR=$SC/tabpfn_cache
+export OMP_NUM_THREADS=5 OPENBLAS_NUM_THREADS=5 TABPFN_MODEL_CACHE_DIR=$SC/tabpfn_cache
 SCOREPATH="$C/neuro-causal-pfn/src:$C/neuro-causal-pfn-perfold"
 
 # ---- checks (also the dry run) ----
@@ -51,13 +51,16 @@ PYTHONPATH=$SCOREPATH python -c "import torch, tabpfn, ncpfold.score; from neuro
   || { say "environment: imports or CUDA failed"; ok=0; }
 [ $ok -eq 1 ] || { say "checks failed; nothing runs"; exit 2; }
 say "checks passed | $(hostname) | scorer core e8c3957 perfold abd8494 | builder/reader $(git -C $T rev-parse --short HEAD) | $(python -c 'import torch,tabpfn;print("torch",torch.__version__,"tabpfn",tabpfn.__version__)') | 6 rules x 32 trials"
-if [ $DRY -eq 1 ]; then say "dry run: build 32 representations, phase 0 = default x 32 trials, then ${RULES[*]} x 32, then the reading"; exit 0; fi
+if [ $DRY -eq 1 ]; then say "dry run: build 32 representations, phase 0 = default x 32 trials, then ${RULES[*]} x 32 in $LANES lanes, then the reading"; exit 0; fi
 
 # ---- 1. the 32 representations (CPU), compared with Paper A's by hash ----
 if [ ! -f $P/reps.ok ]; then
-  ( cd $T && PYTHONPATH="$C/neuro-causal-pfn/src" OMP_NUM_THREADS=8 python qsub/paperB_three/build_truecov2.py --base $BASE \
-      --maps "$MAPS" --atlas-dir $AT --out $REPS ) > $P/logs/build.txt 2>&1 < /dev/null || { say "build failed; nothing runs"; exit 1; }
-  grep -P '^CEIL_truecov2_\w+\t[0-9a-f]{64}$' $P/logs/build.txt | sort > $P/reps_sha.tsv
+  pids=(); for m in receptor genetics; do
+    ( cd $T && PYTHONPATH="$C/neuro-causal-pfn/src" OMP_NUM_THREADS=8 python qsub/paperB_three/build_truecov2.py --base $BASE \
+        --maps "$MAPS" --atlas-dir $AT --out $REPS --splits $m ) > $P/logs/build_$m.txt 2>&1 < /dev/null & pids+=($!); done
+  bad=0; for p in "${pids[@]}"; do wait $p || bad=$((bad+1)); done
+  [ $bad -eq 0 ] || { say "build: $bad of 2 splits failed; nothing runs"; exit 1; }
+  cat $P/logs/build_receptor.txt $P/logs/build_genetics.txt | grep -P '^CEIL_truecov2_\w+\t[0-9a-f]{64}$' | sort > $P/reps_sha.tsv
   if ! diff -q <(sort $IN/paperA_truecov2_sha.tsv) $P/reps_sha.tsv > /dev/null; then
     say "the representations built here differ from Paper A's on Myriad in $(diff <(sort $IN/paperA_truecov2_sha.tsv) $P/reps_sha.tsv | grep -c '^>') of 32; nothing runs"; exit 1; fi
   touch $P/reps.ok; say "32 representations built; all 32 equal Paper A's by hash"
@@ -85,16 +88,18 @@ one(){  # RULE SPLIT K
   rc=$?; printf '%s\t%s\t%s\t%s\n' "$R" $N $rc $(( $(date +%s) - t )) >> $P/done.tsv
   [ $rc -eq 0 ] && touch $O/DONE || echo "$R $N" >> $P/failed.txt
   return $rc; }
-lane(){  # RULE SPLIT: the 16 trials of one split
-  local k; for k in $(seq 1 16); do one $1 $2 $k; done; }
-rule_both(){  # RULE: both splits side by side
-  local t=$(date +%s); say "start: $1 (2 lanes x 16 trials)"
-  lane $1 receptor & local a=$!; lane $1 genetics & local b=$!; wait $a; wait $b
-  local n=$(ls -d $OUT/$1/*/DONE 2>/dev/null | wc -l); say "end: $1: $n of 32 done, wall_s=$(( $(date +%s) - t ))"; [ $n -eq 32 ]; }
+pool(){  # RULE...: every (rule, split, trial) dealt round-robin to LANES lanes, each lane in turn
+  local items=() R m k i j; for R in "$@"; do for m in receptor genetics; do for k in $(seq 1 16); do items+=("$R $m $k"); done; done; done
+  local t=$(date +%s) pids=(); say "start: $* (${#items[@]} trials, $LANES lanes)"
+  for ((j = 0; j < LANES; j++)); do
+    ( for ((i = j; i < ${#items[@]}; i += LANES)); do one ${items[$i]}; done ) & pids+=($!); done
+  for p in "${pids[@]}"; do wait $p; done
+  local n=0; for R in "$@"; do n=$(( n + $(ls -d $OUT/$R/*/DONE 2>/dev/null | wc -l) )); done
+  say "end: $*: $n of ${#items[@]} done, wall_s=$(( $(date +%s) - t ))"; [ $n -eq ${#items[@]} ]; }
 
 # ---- 2. phase 0: the sharp rule reproduces Paper A's ceiling run ----
 if [ ! -f $P/phase0.ok ]; then
-  rule_both default || { say "phase 0: not all 32 trials scored; nothing more runs"; exit 1; }
+  pool default || { say "phase 0: not all 32 trials scored; nothing more runs"; exit 1; }
   python - "$OUT/default" "$IN/paperA_truecov2_S.csv" <<'PY' >> $LOG 2>&1 || { say "phase 0: Paper A's ceiling is not reproduced; nothing more runs"; exit 1; }
 import glob, sys, pandas as pd
 o, ref = sys.argv[1], pd.read_csv(sys.argv[2]).set_index(["split", "k"])
@@ -113,7 +118,7 @@ PY
 fi
 
 # ---- 3. the five other rules ----
-for R in "${RULES[@]}"; do rule_both $R || say "$R: not complete (see failed.txt / not_run.txt)"; done
+pool "${RULES[@]}" || say "the five rules: not complete (see failed.txt / not_run.txt)"
 rm -f $FLAG; trap - EXIT; say "flag removed: the card is free"
 nd=$(ls -d $OUT/*/*/DONE 2>/dev/null | wc -l)
 say "scorings end: $nd of 192 done, $(cat $P/failed.txt 2>/dev/null | wc -l) failed, $(cat $P/not_run.txt 2>/dev/null | wc -l) not run"

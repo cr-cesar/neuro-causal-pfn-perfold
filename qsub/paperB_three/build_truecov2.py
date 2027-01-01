@@ -85,8 +85,9 @@ def load_base(base: str):
     return meta0, F, files
 
 
-def build(base: str, maps: str, atlas_dir: str, out_root: str, gr=None) -> list:
-    """Write the 32 folders; returns [(name, sha256)]. ``gr``: the core's giles_replica (injectable for tests)."""
+def build(base: str, maps: str, atlas_dir: str, out_root: str, gr=None, splits=SPLITS) -> list:
+    """Write the 16 folders of each split; returns [(name, sha256)]. ``gr``: the core's giles_replica (injectable
+    for tests)."""
     if gr is None:
         from neurocausalpfn.prior import giles_replica as gr
     t0 = time.time()
@@ -98,7 +99,7 @@ def build(base: str, maps: str, atlas_dir: str, out_root: str, gr=None) -> list:
         raise SystemExit(f"{missing} of {len(paths)} disconnectome maps are missing")
     print(json.dumps(dict(n_images=len(names))), flush=True)
     out = []
-    for sp in SPLITS:
+    for sp in splits:
         lab = gr.label_images(paths, gr.load_atlas_pairs(atlas_dir, sp), coverage=True)
         if len(lab) != len(names):
             raise SystemExit(f"{sp}: {len(lab)} label rows for {len(names)} images")
@@ -120,19 +121,21 @@ def main(argv=None):
     ap.add_argument("--maps", help="folder holding disconnectomes/")
     ap.add_argument("--atlas-dir")
     ap.add_argument("--out", help="root for the 32 folders")
+    ap.add_argument("--splits", nargs="+", choices=SPLITS, default=list(SPLITS),
+                    help="build only these splits (two processes can build the two splits side by side)")
     ap.add_argument("--hash-only", metavar="ROOT", help="only print the hashes of the folders under ROOT")
     a = ap.parse_args(argv)
     if a.hash_only:
-        rows = hash_all(a.hash_only)
+        rows, want = hash_all(a.hash_only), 32
     else:
         if not all([a.base, a.maps, a.atlas_dir, a.out]):
             ap.error("--base, --maps, --atlas-dir and --out are needed to build")
-        rows = build(a.base, a.maps, a.atlas_dir, a.out)
-    if len(rows) != 32:
-        print(f"{len(rows)} folders, expected 32", file=sys.stderr)
+        rows, want = build(a.base, a.maps, a.atlas_dir, a.out, splits=a.splits), 16 * len(a.splits)
+    if len(rows) != want:
+        print(f"{len(rows)} folders, expected {want}", file=sys.stderr)
     for name, h in rows:
         print(f"{name}\t{h}")
-    sys.exit(0 if len(rows) == 32 else 1)
+    sys.exit(0 if len(rows) == want else 1)
 
 
 if __name__ == "__main__":

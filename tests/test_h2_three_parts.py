@@ -211,6 +211,9 @@ def test_builder_writes_32_aligned_folders_and_hashes_them(tmp_path):
     assert np.array_equal(f["Ztr"], want[f["tr_idx"]]) and np.array_equal(f["Zte"], want[f["te_idx"]])
     m = json.load(open(d / "meta.json"))
     assert m["dim"] == 2 and m["training"]["held_out"] == {"fold": 0, "n": 2} and "--deficits 3" in m["meta"]["representation"]
+    # one split at a time (two processes side by side) gives the same folders
+    one = bt.build(str(base), str(maps), "atlases", str(tmp_path / "reps_g"), gr=_FakeGR, splits=["genetics"])
+    assert len(one) == 16 and dict(one)["CEIL_truecov2_genetics_03"] == dict(rows)["CEIL_truecov2_genetics_03"]
     # a changed value changes the hash
     g = dict(np.load(d / "fold0.npz")); g["Ztr"] = g["Ztr"].copy(); g["Ztr"][0, 0] += 1e-3
     np.savez(d / "fold0.npz", **g)
