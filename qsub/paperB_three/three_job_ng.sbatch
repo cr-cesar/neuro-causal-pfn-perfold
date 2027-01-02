@@ -6,8 +6,10 @@
 #           CEIL_truecov2_<M>_<K> representation, under RULE, validation images, predictions saved
 #   phase0  under the sharp rule, every trial's S-learner reproduces Paper A's ceiling run within 0.0005
 #   read    ncpfold.h2_three_parts (checks first; writes aggregates only if every check passes)
-# Node type (2 Jan 2027, BOARD 2, 00:26): every job is pinned to the standard nodes (feature D). Phase 0 found 31 of
-# 32 trials identical to Paper A's ceiling run and one apart, the one Paper A had scored on a node of type T.
+# Node type (2 Jan 2027, BOARD 2, 00:26 and 01:37): phase 0 found 31 of 32 trials identical to Paper A's ceiling run
+# and one apart, the one Paper A had scored on a node of type T. Myriad rewrites --constraint to "[D|T]", so the
+# pin is made by submit_ng.sh, which excludes the nodes of the other type, and checked here: a labels or score job
+# stops (exit 3) before any fit unless its node has the feature NODE_TYPE (default D).
 #   OUTROOT  (score) another output root than cov/, for the diagnostic scorings of that trial (submit_ng.sh --diag)
 #   P0_ALT   (phase0) "split:k=ROOT ...": for these trials the reference is the scoring under ROOT (a standard-node
 #            rerun) and not Paper A's run; such a trial must also DIFFER from Paper A's run, else the entry is refused
@@ -18,7 +20,6 @@
 #SBATCH --mem=64G
 #SBATCH --time=06:00:00
 #SBATCH --exclude=node-d00a-042
-#SBATCH --constraint=D
 #SBATCH --output=/home/ucabcrc/Scratch/paperB_1jan_three/logs/%x-%j.out
 set -uo pipefail
 umask 077
@@ -33,6 +34,12 @@ SCOREPATH="$C/neuro-causal-pfn/src:$C/neuro-causal-pfn-perfold"
 [ "$(git -C $C/neuro-causal-pfn-perfold rev-parse --short HEAD)" = abd8494 ] && [ "$(git -C $C/neuro-causal-pfn rev-parse --short HEAD)" = e8c3957 ] \
   || { echo "scorer commit mismatch"; exit 2; }
 echo "MODE=$MODE ${RULE:-} ${M:-} ${K:-} | host $(hostname) | $(date '+%F %T %Z')"
+case $MODE in labels|score)
+  NT=${NODE_TYPE:-D}; FEAT=$(scontrol show node "$(hostname -s)" 2>/dev/null | grep -o 'AvailableFeatures=[^ ]*' | cut -d= -f2)
+  # without scontrol on the node: Myriad names a node after its type (node-d00a-010 is type D)
+  [ -n "$FEAT" ] || FEAT=$(hostname -s | sed -n 's/^node-\([a-z]\).*/\1/p' | tr a-z A-Z)
+  case ",$FEAT," in *",$NT,"*) echo "node type $NT confirmed ($FEAT)";; *) echo "this node is not of type $NT (features: ${FEAT:-unknown}); nothing is fitted"; exit 3;; esac;;
+esac
 t0=$(date +%s)
 case $MODE in
 labels)
